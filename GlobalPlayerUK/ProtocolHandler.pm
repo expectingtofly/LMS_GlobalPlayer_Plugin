@@ -171,6 +171,14 @@ sub close {
 
 	main::DEBUGLOG && $log->is_debug && $log->debug('close called');
 
+	# stop any pending programme web socket retry and close it if still open
+	$v->{'closed'} = 1;
+	Slim::Utils::Timers::killTimers($self, \&_startMetaWS);
+	if ($v->{'ws'} && $v->{'ws'}->isOpen()) {
+		$v->{'ws'}->endListenAsync();
+		$v->{'ws'}->close();
+	}
+
 	if ($v->{'trackWS'} && $v->{'trackWS'}->isOpen()) {
 		$v->{'trackWS'}->send('{"actions":[{"type":"unsubscribe","stream_id":"' . $v->{'stationId'} . '"}]}');
 		$v->{'trackWS'}->close();
@@ -295,19 +303,6 @@ sub new {
 		}
 	}
 
-	my $connected = 0;
-	my $ws = Plugins::GlobalPlayerUK::simpleAsyncWS->new( 'wss://metadata.musicradio.com/v2/now-playing',
-		sub {
-			main::DEBUGLOG && $log->is_debug && $log->debug("Connect Succeeeded");	
-			$connected = 1;		
-		},
-		sub {
-			$log->error("Failed to Connect to web socket");
-			return;
-		},
-
-	);
-
 	my $heraldid = _getItemId($masterUrl);
 	my $bufferLength = getBufferLength();
 
@@ -342,7 +337,9 @@ sub new {
 		'isContinue' => $props->{isContinue},   #Indicator that we are continueing to the next live programme (track)
 		'setTimings' => 0,		#Indicator that we have set the current programme timings
 		'headers'	=> 0,		#M3U8 headers for http checking
-		'ws' => $ws,			# The web socket where we get the programme information
+		'ws' => 0,			# The web socket where we get the programme information (set by _startMetaWS)
+		'wsRetries' => 0,		# failed programme web socket connection attempts in a row
+		'closed' => 0,			# set when LMS closes this stream, stops retries
 		'trackWS' => 0,			# The web socket where we get the track information
 		'trackData' => '',		# Where we hold the track data
 		'lastTrackData' => time(),	# Time we got the last track
@@ -354,11 +351,43 @@ sub new {
 	};
 
 	#Kick off looking for m3u8
+	$self->_startMetaWS();
+
+	return $self;
+}
+
+
+use constant WS_RETRY_MAX_DELAY => 15;    # max seconds between programme web socket retries
+
+# Connect to the programme web socket and subscribe. If the connect fails, or the socket breaks
+# before we have the m3u8, retry with back-off. Previously a single failed connect left the
+# stream waiting for data that never came (silence, then rebuffering until LMS gave up).
+sub _startMetaWS {
+	my $self = shift;
+	my $v    = $self->vars;
+
+	return if $v->{'havem3u8'} || $v->{'closed'};
+
+	my $heraldid  = $v->{'stationId'};
+	my $connected = 0;
+
+	my $ws = Plugins::GlobalPlayerUK::simpleAsyncWS->new( 'wss://metadata.musicradio.com/v2/now-playing',
+		sub {
+			main::DEBUGLOG && $log->is_debug && $log->debug("Connect Succeeeded");
+			$connected = 1;
+		},
+		sub {
+			$log->error("Failed to Connect to web socket");
+			return;
+		},
+	);
+	$v->{'ws'} = $ws;
 
 	if ($connected) {
+		$v->{'wsRetries'} = 0;
 		$ws->send('{"actions":[{"type":"subscribe","service":"' . $heraldid . '"}]}');
 
-		$ws->listenAsync(			
+		$ws->listenAsync(
 			sub {
 				my $readin = shift;
 				main::DEBUGLOG && $log->is_debug && $log->debug("message arrived");
@@ -369,13 +398,38 @@ sub new {
 				}
 			},
 			sub {
-				$log->warn("Failed to read WebSocket for Track Meta Data");
+				$log->warn("Failed to read WebSocket for programme meta data");
+				$self->_retryMetaWS() if !$v->{'havem3u8'};
 			},
 		);
-
+	} else {
+		$self->_retryMetaWS();
 	}
 
-	return $self;
+	return;
+}
+
+
+sub _retryMetaWS {
+	my $self = shift;
+	my $v    = $self->vars;
+
+	return if $v->{'havem3u8'} || $v->{'closed'};
+
+	if ($v->{'ws'}) {
+		$v->{'ws'}->endListenAsync();
+		$v->{'ws'}->close() if $v->{'ws'}->isOpen();
+	}
+	$v->{'ws'} = 0;
+
+	$v->{'wsRetries'}++;
+	my $delay = min( WS_RETRY_MAX_DELAY, 2 ** ($v->{'wsRetries'} - 1) );   # 1, 2, 4, 8, 15, 15 ...
+	$log->warn("Programme web socket not available, retry $v->{'wsRetries'} in $delay s");
+
+	Slim::Utils::Timers::killTimers($self, \&_startMetaWS);
+	Slim::Utils::Timers::setTimer($self, time() + $delay, \&_startMetaWS);
+
+	return;
 }
 
 
