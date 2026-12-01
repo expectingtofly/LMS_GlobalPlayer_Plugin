@@ -45,7 +45,8 @@ use constant MIN_OUT    => 8192;
 use constant DATA_CHUNK => 128 * 1024;
 use constant CHUNK_SECONDS => 9.98;
 use constant END_OF_M3U8 => '#EXT-X-ENDLIST';
-use constant RETRY_LIMIT => 3;
+use constant RETRY_LIMIT => 6;            # with back-off: 1+2+4+8+8+8 = 31 s in total
+use constant RETRY_MAX_DELAY => 8;        # max seconds between segment / playlist retries
 
 
 Slim::Player::ProtocolHandlers->registerHandler('globalplayer', __PACKAGE__);
@@ -351,6 +352,7 @@ sub new {
 		'bufferLength' => $bufferLength,	# The preferences for how much buffer time from live edge we use
 		'm3u8Delay'	=> 8,		# The seconds between checking for new m3u8 content, this reduces if nothing new.
 		'retryCount' => 0,      # Streaming retries
+		'retryAt' => 0,			# earliest time for the next segment / playlist retry
 	};
 
 	#Kick off looking for m3u8
@@ -633,7 +635,8 @@ sub sysread {
 			if (   length $v->{'outBuf'} < MIN_OUT
 				&& !$v->{'fetching'}
 				&& $v->{'streaming'}
-				&& ($v->{'arrayPlace'} < scalar @m3u8arr ) ) {
+				&& ($v->{'arrayPlace'} < scalar @m3u8arr )
+				&& ( time() >= $v->{'retryAt'} ) ) {    # honour retry back-off
 				main::DEBUGLOG && $log->is_debug && $log->debug("Getting more data");
 				$v->{'fetching'} = 1;
 
@@ -708,6 +711,7 @@ sub sysread {
 							$v->{'streaming'} = 0;
 						}
 						$v->{'retryCount'} = 0;
+						$v->{'retryAt'} = 0;
 						$v->{'fetching'} = 0;
 					},
 
@@ -720,7 +724,10 @@ sub sysread {
 							$log->error("Failed to connect to $url ($_[1]) retry count exceeded ending stream");
 							$v->{'streaming'} = 0;
 						} else {
-							$log->info("Failed to connect to $url ($_[1]) retrying...");
+							# wait before retrying instead of retrying immediately
+							my $delay = _retryDelay($v->{'retryCount'});
+							$log->warn("Failed to connect to $url ($_[1]) retry $v->{'retryCount'} in $delay s");
+							$v->{'retryAt'} = time() + $delay;
 							$v->{'arrayPlace'} -= 2;
 						}
 
@@ -746,7 +753,7 @@ sub sysread {
 		return $bytes;
 	} elsif ( $v->{'streaming'} ) {
 		if ($v->{'havem3u8'}) {
-			if (!$v->{'fetching'} && $v->{'onlyMaster'}) {
+			if (!$v->{'fetching'} && $v->{'onlyMaster'} && ( time() >= $v->{'retryAt'} ) ) {
 				$v->{'fetching'} = 1;
 				_getRealM3u8(
 					$v->{'m3u8'},
@@ -755,12 +762,22 @@ sub sysread {
 						$v->{'m3u8'} = $realM3u8;
 						$v->{'onlyMaster'} = 0;
 						main::DEBUGLOG && $log->is_debug && $log->debug("Have real m3u8 $realM3u8");
+						$v->{'retryCount'} = 0;
+						$v->{'retryAt'} = 0;
 						$v->{'fetching'} = 0;
 					},
 					sub {
-						$log->error("failed to get M3u8 playlist");
+						# retry the master playlist with back-off instead of ending the stream at once
+						$v->{'retryCount'}++;
+						if ($v->{'retryCount'} > RETRY_LIMIT) {
+							$log->error("failed to get M3u8 playlist, retry count exceeded ending stream");
+							$v->{'streaming'} = 0;
+						} else {
+							my $delay = _retryDelay($v->{'retryCount'});
+							$log->warn("failed to get M3u8 playlist, retry $v->{'retryCount'} in $delay s");
+							$v->{'retryAt'} = time() + $delay;
+						}
 						$v->{'fetching'} = 0;
-						$v->{'streaming'} = 0;
 					}
 				);
 
@@ -826,6 +843,13 @@ sub sysread {
 
 
 	return 0;
+}
+
+
+# back-off for segment and playlist retries: 1, 2, 4, 8, 8, 8 s
+sub _retryDelay {
+	my $count = shift;
+	return min( RETRY_MAX_DELAY, 2 ** ($count - 1) );
 }
 
 
