@@ -294,6 +294,8 @@ sub setTimings {
 }
 
 
+use constant RESUME_WINDOW => 600;    # resume after the last delivered segment if it is at most this old (s)
+
 sub new {
 	my $class  = shift;
 	my $args   = shift;
@@ -356,11 +358,21 @@ sub new {
 	my $heraldid = _getItemId($masterUrl);
 	my $bufferLength = getBufferLength();
 
+	my $resumeEpoch = 0;
 	if ($props->{isContinue} && (str2time($props->{'oldFinishTime'}) > time() ) ) {
 		main::DEBUGLOG && $log->is_debug && $log->debug("The last track didn't complete properly for some reason");
 		$props->{isContinue} = 0;
 		$props->{oldFinishTime} = '';
 		$song->pluginData( props   => $props );
+
+		# After an early end caused by an error, continue right after the last segment the player
+		# received, instead of jumping back to "live minus buffer" (which replays audio the player
+		# already has, heard as the last minute or so in a loop)
+		my $last = $song->pluginData('lastSegEpoch') || 0;
+		if ( $props->{earlyEnd} && $last && !$startTime && ( (time() * 1000) - $last ) < (RESUME_WINDOW * 1000) ) {
+			$resumeEpoch = $last;
+			$log->warn("Previous programme stream ended early, will resume after segment $last");
+		}
 	}
 
 	${*$self}{contentType} = 'aac';
@@ -395,6 +407,7 @@ sub new {
 		'lastSegEpoch' => 0,		# epoch (ms) of the last segment delivered to the player
 		'realign' => 0,			# re-find our place by segment time in the next playlist read
 		'seekOffset'=> $startTime,	# The seek offset
+		'resumeEpoch' => $resumeEpoch,	# resume after this segment epoch (ms) on first fetch
 		'bufferLength' => $bufferLength,	# The preferences for how much buffer time from live edge we use
 		'm3u8Delay'	=> 8,		# The seconds between checking for new m3u8 content, this reduces if nothing new.
 		'retryCount' => 0,      # Streaming retries
@@ -704,14 +717,18 @@ sub sysread {
 						main::DEBUGLOG && $log->is_debug && $log->debug("Seeking and using the time : $epoch ");
 					}
 
-					if ((!$v->{'isContinue'}) || $v->{'isSeeking'} ) {
+					if ( $v->{'resumeEpoch'} && !$v->{'isSeeking'} ) {
+						# seamless resume after an early end of the previous stream
+						$v->{'arrayPlace'} = _placeAfterEpoch( \@m3u8arr, $v->{'resumeEpoch'} );
+						$log->warn("Resuming at position $v->{'arrayPlace'} after segment $v->{'resumeEpoch'}");
+					} elsif ((!$v->{'isContinue'}) || $v->{'isSeeking'} ) {
 						$self->setM3U8Array($epoch);
 					} else {
 						$v->{'arrayPlace'} = 6;
 					}
 
-					#if its the last one in the m3u8 it doesn't give enough time and you get a pause, so adjusting
-					if (!$v->{'isSeeking'} && ( $v->{'arrayPlace'} != 6) && (scalar @m3u8arr == ($v->{'arrayPlace'} + 1))) {
+					#if its the last one in the m3u8 it doesn't give enough time and you get a pause, so adjusting (not when resuming)
+					if (!$v->{'isSeeking'} && !$v->{'resumeEpoch'} && ( $v->{'arrayPlace'} != 6) && (scalar @m3u8arr == ($v->{'arrayPlace'} + 1))) {
 						$v->{'arrayPlace'} -= 2;
 						main::DEBUGLOG && $log->is_debug && $log->debug("Reducing start point to allow startup");
 					}
@@ -729,6 +746,14 @@ sub sysread {
 				if ((!$v->{'setTimings'}) && $v->{'duration'} ) {
 					$self->setTimings((($v->{'arrayPlace'} - 6) / 2) * CHUNK_SECONDS );
 					$v->{'setTimings'} = 1;
+				}
+
+				if ( $v->{'arrayPlace'} >= scalar @m3u8arr ) {
+					# resumed at the live edge: next segment not published yet, wait for a playlist refresh
+					main::DEBUGLOG && $log->is_debug && $log->debug("No segment at $v->{'arrayPlace'} yet, waiting for playlist refresh");
+					$v->{'fetching'} = 0;
+					$! = EINTR;
+					return undef;
 				}
 
 				my $segLine = $m3u8arr[$v->{'arrayPlace'}];
