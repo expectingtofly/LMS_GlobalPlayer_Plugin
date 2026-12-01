@@ -200,18 +200,46 @@ sub setM3U8Array {
 	my @arr = @{$v->{'m3u8Arr'} };
 
 	main::DEBUGLOG && $log->is_debug && $log->debug('starting ' . ((scalar @arr) - 1));
-	for ( my $i = ((scalar @arr) - 1) ; $i >= 6 ; $i -= 2 ) {
-		main::DEBUGLOG && $log->is_debug && $log->debug('comparing ' . substr($arr[$i],0,13) . ' and ' . $fulltime);
-		if (int(substr($arr[$i],0,13)) < $fulltime) {
+
+	# Only look at segment lines. Stepping back by 2 from the last line landed on the #EXTINF
+	# lines when a playlist ends with #EXT-X-ENDLIST (a finished programme, which the meta data
+	# still reports just after the hour), and "#EXTINF:9.98," was then requested as a segment (404).
+	my $firstSeg = 0;
+	for ( my $i = ((scalar @arr) - 1) ; $i >= 6 ; $i-- ) {
+		my $e = _segEpoch( $arr[$i] ) or next;
+		$firstSeg = $i;
+		main::DEBUGLOG && $log->is_debug && $log->debug('comparing ' . $e . ' and ' . $fulltime);
+		if ( $e < $fulltime ) {
 			main::DEBUGLOG && $log->is_debug && $log->debug('Found it ' . $i . ' had ' . $arr[$i] . ' and ' . $fulltime);
 			$v->{'arrayPlace'} = $i;
 			return;
 		}
-		main::INFOLOG && $log->is_info && $log->info('Not Found it ' . $i);
 	}
-	$v->{'arrayPlace'} = 6; #set it to start
+	$v->{'arrayPlace'} = $firstSeg || 6; #set it to start (first segment)
 
 	return;
+}
+
+
+# epoch in ms from a segment line (the file name starts with a 13 digit epoch), 0 if not a segment
+sub _segEpoch {
+	my $line = shift // '';
+	return ( $line =~ m{(?:^|/)(\d{13})[^/]*$} ) ? $1 + 0 : 0;
+}
+
+
+# index of the first segment newer than $epochMs. If there is none yet, return a position just
+# past the last segment, so sysread waits for the next playlist refresh.
+sub _placeAfterEpoch {
+	my ( $arr, $epochMs ) = @_;
+	my $lastSeg = 0;
+
+	for ( my $i = 6 ; $i < scalar @$arr ; $i++ ) {
+		my $e = _segEpoch( $arr->[$i] ) or next;
+		return $i if $e > $epochMs;
+		$lastSeg = $i;
+	}
+	return $lastSeg ? $lastSeg + 2 : 6;
 }
 
 
@@ -347,6 +375,8 @@ sub new {
 		'trackData' => '',		# Where we hold the track data
 		'lastTrackData' => time(),	# Time we got the last track
 		'isSeeking' => $isSeeking,	# Are we starting as a result of a seek
+		'lastSegEpoch' => 0,		# epoch (ms) of the last segment delivered to the player
+		'realign' => 0,			# re-find our place by segment time in the next playlist read
 		'seekOffset'=> $startTime,	# The seek offset
 		'bufferLength' => $bufferLength,	# The preferences for how much buffer time from live edge we use
 		'm3u8Delay'	=> 8,		# The seconds between checking for new m3u8 content, this reduces if nothing new.
@@ -451,9 +481,10 @@ sub inboundTrackMetaData {
 			$v->{'m3u8'} = $props->{'m3u8'};
 			$v->{'havem3u8'} = 1;
 			$v->{'tempm3u8'} = 0;
-			$v->{'setTimings'} = 0;			
+			$v->{'setTimings'} = 0;
 
 			$v->{'onlyMaster'} = 1;
+			$v->{'realign'} = 1;    # re-find position by segment time once the real playlist is read
 		}
 
 		if ( $json->{'now_playing'}->{'type'} eq 'track') {
@@ -683,7 +714,18 @@ sub sysread {
 					$v->{'setTimings'} = 1;
 				}
 
-				my $url = _replaceUrl($v->{'m3u8'},$m3u8arr[$v->{'arrayPlace'}]);
+				my $segLine = $m3u8arr[$v->{'arrayPlace'}];
+
+				# safety net: never request a tag line (#...) as a segment, step to the next line
+				if ( !_segEpoch($segLine) && $segLine =~ /^#/ ) {
+					main::DEBUGLOG && $log->is_debug && $log->debug("Line $v->{'arrayPlace'} is not a segment ($segLine), moving on");
+					$v->{'arrayPlace'}++;
+					$v->{'fetching'} = 0;
+					$! = EINTR;
+					return undef;
+				}
+
+				my $url = _replaceUrl($v->{'m3u8'},$segLine);
 				main::DEBUGLOG && $log->is_debug && $log->debug("Now at  $v->{'arrayPlace'} ending at $v->{'lastArr'} ");
 				main::DEBUGLOG && $log->is_debug && $log->debug("Getting $url");
 
@@ -702,6 +744,12 @@ sub sysread {
 						my $availbytes = (length(${ $http->contentRef }) - $bytesused);
 				
 						$v->{'inBuf'} .= substr(${ $http->contentRef }, $bytesused, $availbytes);
+
+						# remember what the player has received, survives into the next track
+						if ( my $ep = _segEpoch($segLine) ) {
+							$v->{'lastSegEpoch'} = $ep;
+							$song->pluginData( lastSegEpoch => $ep );
+						}
 
 						if ($v->{'arrayPlace'} > $v->{'lastArr'}) {
 							main::DEBUGLOG && $log->is_debug && $log->debug("Last item end streaming $v->{'lastArr'} ");
@@ -775,6 +823,16 @@ sub sysread {
 							main::DEBUGLOG && $log->is_debug && $log->debug('Have Array #' . scalar @{$in});
 							$v->{'m3u8Arr'} =$in;
 							$v->{'lastm3u8'} = time();
+
+							# after switching from the temporary to the real programme playlist the
+							# line numbers no longer match, so find our place again by segment time
+							if ( $v->{'realign'} ) {
+								$v->{'realign'} = 0;
+								my $old = $v->{'arrayPlace'};
+								$v->{'arrayPlace'} = $v->{'lastSegEpoch'} ? _placeAfterEpoch( $in, $v->{'lastSegEpoch'} ) : 6;
+								$v->{'setTimings'} = 0;
+								$log->warn("Realigned in real programme playlist from position $old to $v->{'arrayPlace'}");
+							}
 
 							my @lastCheckArr = @{$v->{'m3u8Arr'}};
 							main::DEBUGLOG && $log->is_debug && $log->debug('last item  ' . $lastCheckArr[-1]);
