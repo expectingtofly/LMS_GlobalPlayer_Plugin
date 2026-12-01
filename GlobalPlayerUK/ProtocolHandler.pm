@@ -765,7 +765,8 @@ sub sysread {
 				);
 
 			} else {
-				if ( !$v->{'fetching'} && (!$v->{'m3u8Arr'} || (($v->{'arrayPlace'} > scalar @m3u8arr) && ( ($v->{'lastm3u8'} + $v->{'m3u8Delay'}) < time() ))) )  {
+				# >= : also refresh when the position is exactly at the end of the array (otherwise nothing is fetched and nothing refreshed)
+				if ( !$v->{'fetching'} && (!$v->{'m3u8Arr'} || (($v->{'arrayPlace'} >= scalar @m3u8arr) && ( ($v->{'lastm3u8'} + $v->{'m3u8Delay'}) < time() ))) )  {
 					main::DEBUGLOG && $log->is_debug && $log->debug('Getting Fresh M3u8 ' . Time::HiRes::time());
 					$v->{'fetching'} = 1;
 					$self->readM3u8(
@@ -779,7 +780,7 @@ sub sysread {
 							my @lastCheckArr = @{$v->{'m3u8Arr'}};
 							main::DEBUGLOG && $log->is_debug && $log->debug('last item  ' . $lastCheckArr[-1]);
 
-							if ($lastCheckArr[-1] eq END_OF_M3U8) {
+							if (@lastCheckArr && ($lastCheckArr[-1] // '') eq END_OF_M3U8) {    # playlist can be empty
 								main::DEBUGLOG && $log->is_debug && $log->debug('New last array from ' . $v->{'lastArr'});
 								$v->{'lastArr'} = (scalar @lastCheckArr) - 2;
 								main::DEBUGLOG && $log->is_debug && $log->debug('setting last array to ' . $v->{'lastArr'});
@@ -789,14 +790,14 @@ sub sysread {
 								}
 
 							} else {
-								if ( $v->{'lastArraySize'} == scalar $v->{'m3u8Arr'} ) {
+								if ( $v->{'lastArraySize'} == scalar @{ $v->{'m3u8Arr'} } ) {    # count elements, not the reference
 									main::DEBUGLOG && $log->is_debug && $log->debug('Same array size ' . $v->{'lastArraySize'} );
 									$v->{'m3u8Delay'} = 2;
 								} else {
 									main::DEBUGLOG && $log->is_debug && $log->debug('standard m3u8 wait');
 									$v->{'m3u8Delay'} = 9;
 								}
-								$v->{'lastArraySize'} = scalar $v->{'m3u8Arr'};
+								$v->{'lastArraySize'} = scalar @{ $v->{'m3u8Arr'} };
 							}
 							$v->{'fetching'} = 0;
 
