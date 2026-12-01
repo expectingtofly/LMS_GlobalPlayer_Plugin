@@ -107,6 +107,8 @@ sub canDoAction {
 }
 
 
+use constant NEXT_WINDOW => 300;    # our own end-of-track mark is only valid this long (s)
+
 sub getNextTrack {
 	my ( $class, $song, $successCb, $errorCb ) = @_;
 	main::DEBUGLOG && $log->is_debug && $log->debug("getNextTrack++");
@@ -117,7 +119,21 @@ sub getNextTrack {
 
 	main::INFOLOG && $log->is_info && $log->info("Request for next track " . $masterUrl);
 	my $props = $song->pluginData('props');
-	if ($props && !$props->{returnToLive}) {
+
+	# Only continue with the next programme when this plugin ended the previous track itself,
+	# recently. LMS reuses the last song (and its plugin data) on any restart, e.g. play after
+	# stop or the radio coming out of standby; those should start live, not at the beginning of
+	# the current programme. pluginData() stores one key per call, so the mark is one hash ref.
+	my $mark      = $song->pluginData('endMark') || {};
+	my $endReason = $mark->{reason} || '';
+	my $endTime   = $mark->{time} || 0;
+	$song->pluginData( endMark => {} );
+	my $ownEnd = ( $endReason && ( time() - $endTime ) < NEXT_WINDOW ) ? $endReason : '';
+	if ( $props && !$props->{returnToLive} && !$ownEnd ) {
+		$log->warn("Not an automatic programme change, starting live");
+	}
+
+	if ($props && !$props->{returnToLive} && $ownEnd) {
 		main::INFOLOG && $log->is_info && $log->info("Continue to next programme");
 		my $oldm3u8 = $props->{m3u8};
 		my $oldFinish = $props->{finish};
@@ -125,6 +141,7 @@ sub getNextTrack {
 			oldm3u8 => $oldm3u8,
 			m3u8	=>	'',
 			isContinue => 1,
+			earlyEnd => ( $ownEnd eq 'error' ) ? 1 : 0,
 			havem3u8 => 0,
 			oldFinishTime => $oldFinish,
 			schedule  => '',
@@ -881,6 +898,14 @@ sub sysread {
 
 	# end of streaming and make sure timer is not running
 	main::INFOLOG && $log->is_info && $log->info("end streaming");
+
+	# Remember that this plugin ended the track, and why: at the end of the programme, or early
+	# (errors). getNextTrack only continues with the next programme after such an end.
+	if ( !$v->{'endMarked'} ) {
+		$v->{'endMarked'} = 1;
+		my $reason = ( $v->{'arrayPlace'} > $v->{'lastArr'} ) ? 'programme' : 'error';
+		$song->pluginData( endMark => { reason => $reason, time => time() } );
+	}
 
 
 	return 0;
