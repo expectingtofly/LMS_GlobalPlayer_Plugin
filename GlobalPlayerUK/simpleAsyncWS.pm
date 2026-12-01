@@ -58,10 +58,11 @@ sub isOpen {
 sub close {
 	my ($self) = @_;
 
-	main::INFOLOG && $log->is_info && $log->info("Close web socket connect with status: " . $self->{tcp_socket}->connected() );
+	# tolerate a socket that was never opened
+	main::INFOLOG && $log->is_info && $log->info("Close web socket connect with status: " . ($self->{tcp_socket} ? ($self->{tcp_socket}->connected() // 0) : 'never opened') );
 
 	$self->{continue_listening} = 0;
-	$self->{client}->disconnect;
+	$self->{client}->disconnect if $self->{client};
 	$self->{tcp_socket}->close if $self->{socket_open};
 	$self->{socket_open} =0;
 
@@ -109,15 +110,26 @@ sub _connect {
 			PeerPort => "$proto($port)",
 			Proto => 'tcp',
 			Blocking => 1,
+			Timeout => 10,    # never block LMS longer than this on connect
 			SSL_startHandshake => 1,
-		) or $cbConnectFailed->("Failed to connect to socket: $!,$SSL_ERROR");
+		);
 	} else {
 		$self->{tcp_socket} = IO::Socket::INET->new(
 			PeerAddr => $host,
 			PeerPort => "$proto($port)",
 			Proto => 'tcp',
 			Blocking => 1,
-		) or $cbConnectFailed->("Failed to connect to socket: $!");
+			Timeout => 10,
+		);
+	}
+
+	# Stop here if the socket could not be opened, instead of carrying on with an undefined
+	# socket (which marked the connection as open and called the failure callback twice)
+	if (!$self->{tcp_socket}) {
+		my $err = ($proto eq 'wss') ? "$!,$IO::Socket::SSL::SSL_ERROR" : "$!";
+		$self->{socket_open} = 0;
+		$cbConnectFailed->("Failed to connect to socket: $err");
+		return;
 	}
 
 
