@@ -224,6 +224,17 @@ sub getSeekData {
 }
 
 
+# true when we are (synchronously) inside LMS's player reconnect or power-on resume handling
+sub _calledFromReconnectOrPowerOn {
+	for ( my $i = 1 ; $i < 200 ; $i++ ) {
+		my @frame = caller($i) or last;
+		return 1 if $frame[3] =~ /^Slim::Player::\w+::reconnect$/
+		         || $frame[3] eq 'Slim::Player::Player::resumeOnPower';
+	}
+	return 0;
+}
+
+
 sub setTimings {
 	my $self = shift;
 	my $secondsIn = shift;
@@ -281,6 +292,15 @@ sub new {
 		$props->{restart} = 0;  #Resetting for in case of next seek.
 		$song->pluginData( props   => $props );
 		main::DEBUGLOG && $log->is_debug && $log->debug("Restarting at beginning of track");
+	}
+
+	# A seek requested by LMS while the player reconnects (power cycle, reboot, network drop) or
+	# powers on is LMS trying to continue where it was. For live radio go live instead.
+	# A seek by the user (rewind, scrub) does not come through these code paths and is kept.
+	if ($startTime && _calledFromReconnectOrPowerOn()) {
+		$log->warn("Player reconnected or powered on, ignoring resume position $startTime s and starting live");
+		$startTime = 0;
+		$isSeeking = 0;
 	}
 
 	if ($startTime) {
