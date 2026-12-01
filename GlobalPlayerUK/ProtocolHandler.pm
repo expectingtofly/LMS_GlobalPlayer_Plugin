@@ -200,18 +200,31 @@ sub setM3U8Array {
 	my @arr = @{$v->{'m3u8Arr'} };
 
 	main::DEBUGLOG && $log->is_debug && $log->debug('starting ' . ((scalar @arr) - 1));
-	for ( my $i = ((scalar @arr) - 1) ; $i >= 6 ; $i -= 2 ) {
-		main::DEBUGLOG && $log->is_debug && $log->debug('comparing ' . substr($arr[$i],0,13) . ' and ' . $fulltime);
-		if (int(substr($arr[$i],0,13)) < $fulltime) {
+
+	# Only look at segment lines. Stepping back by 2 from the last line landed on the #EXTINF
+	# lines when a playlist ends with #EXT-X-ENDLIST (a finished programme, which the meta data
+	# still reports just after the hour), and "#EXTINF:9.98," was then requested as a segment (404).
+	my $firstSeg = 0;
+	for ( my $i = ((scalar @arr) - 1) ; $i >= 6 ; $i-- ) {
+		my $e = _segEpoch( $arr[$i] ) or next;
+		$firstSeg = $i;
+		main::DEBUGLOG && $log->is_debug && $log->debug('comparing ' . $e . ' and ' . $fulltime);
+		if ( $e < $fulltime ) {
 			main::DEBUGLOG && $log->is_debug && $log->debug('Found it ' . $i . ' had ' . $arr[$i] . ' and ' . $fulltime);
 			$v->{'arrayPlace'} = $i;
 			return;
 		}
-		main::INFOLOG && $log->is_info && $log->info('Not Found it ' . $i);
 	}
-	$v->{'arrayPlace'} = 6; #set it to start
+	$v->{'arrayPlace'} = $firstSeg || 6; #set it to start (first segment)
 
 	return;
+}
+
+
+# epoch in ms from a segment line (the file name starts with a 13 digit epoch), 0 if not a segment
+sub _segEpoch {
+	my $line = shift // '';
+	return ( $line =~ m{(?:^|/)(\d{13})[^/]*$} ) ? $1 + 0 : 0;
 }
 
 
@@ -683,7 +696,18 @@ sub sysread {
 					$v->{'setTimings'} = 1;
 				}
 
-				my $url = _replaceUrl($v->{'m3u8'},$m3u8arr[$v->{'arrayPlace'}]);
+				my $segLine = $m3u8arr[$v->{'arrayPlace'}];
+
+				# safety net: never request a tag line (#...) as a segment, step to the next line
+				if ( !_segEpoch($segLine) && $segLine =~ /^#/ ) {
+					main::DEBUGLOG && $log->is_debug && $log->debug("Line $v->{'arrayPlace'} is not a segment ($segLine), moving on");
+					$v->{'arrayPlace'}++;
+					$v->{'fetching'} = 0;
+					$! = EINTR;
+					return undef;
+				}
+
+				my $url = _replaceUrl($v->{'m3u8'},$segLine);
 				main::DEBUGLOG && $log->is_debug && $log->debug("Now at  $v->{'arrayPlace'} ending at $v->{'lastArr'} ");
 				main::DEBUGLOG && $log->is_debug && $log->debug("Getting $url");
 
