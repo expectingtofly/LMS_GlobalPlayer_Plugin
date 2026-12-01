@@ -345,6 +345,7 @@ sub new {
 		'ws' => $ws,			# The web socket where we get the programme information
 		'trackWS' => 0,			# The web socket where we get the track information
 		'trackData' => '',		# Where we hold the track data
+		'trackWSRetries' => 0,		# failed track web socket connects in a row
 		'lastTrackData' => time(),	# Time we got the last track
 		'isSeeking' => $isSeeking,	# Are we starting as a result of a seek
 		'seekOffset'=> $startTime,	# The seek offset
@@ -398,6 +399,7 @@ sub trackMetaData {
 		);
 
 		if ($connected) {
+			$v->{'trackWSRetries'} = 0;
 			$v->{'trackWS'}->send('{"actions":[{"type":"subscribe","service":"' . $v->{'stationId'} . '"}]}');			
 			$v->{'trackWS'}->listenAsync(
 				sub {
@@ -415,9 +417,20 @@ sub trackMetaData {
 						Slim::Utils::Timers::setTimer($self, time() + 30, \&trackMetaData);
 				}
 			);
+			Slim::Utils::Timers::killTimers($self, \&sendHeartBeat);    # no duplicate heartbeat timers after a reconnect
 			$self->sendHeartBeat() if $connected;
 		} else {
 			$log->error("Could not listen for track meta data ");
+
+			# Drop the failed socket (it blocked any later attempt, so only the programme info was
+			# shown until the next programme) and retry with back-off
+			$v->{'trackWS'}->close() if $v->{'trackWS'}->isOpen();
+			$v->{'trackWS'} = 0;
+			$v->{'trackWSRetries'}++;
+			my $delay = min( 60, 5 * 2 ** ($v->{'trackWSRetries'} - 1) );    # 5, 10, 20, 40, 60, 60 ... s
+			$log->warn("Track meta data web socket not available, retry $v->{'trackWSRetries'} in $delay s");
+			Slim::Utils::Timers::killTimers($self, \&trackMetaData);
+			Slim::Utils::Timers::setTimer($self, time() + $delay, \&trackMetaData);
 		}
 		
 	}
