@@ -45,7 +45,10 @@ use constant MIN_OUT    => 8192;
 use constant DATA_CHUNK => 128 * 1024;
 use constant CHUNK_SECONDS => 9.98;
 use constant END_OF_M3U8 => '#EXT-X-ENDLIST';
-use constant RETRY_LIMIT => 3;
+use constant RETRY_LIMIT => 6;            # was 3, now with back-off (1+2+4+8+8+8 = 31 s total)
+use constant RETRY_MAX_DELAY => 8;        # max seconds between segment / playlist retries
+use constant WS_RETRY_MAX_DELAY => 15;    # max seconds between programme web socket retries
+use constant TRACK_WS_MAX_DELAY => 60;    # max seconds between track meta data web socket retries
 
 
 Slim::Player::ProtocolHandlers->registerHandler('globalplayer', __PACKAGE__);
@@ -171,6 +174,14 @@ sub close {
 
 	main::DEBUGLOG && $log->is_debug && $log->debug('close called');
 
+	# stop any pending programme web socket retry and close it if still open
+	$v->{'closed'} = 1;
+	Slim::Utils::Timers::killTimers($self, \&_startMetaWS);
+	if ($v->{'ws'} && $v->{'ws'}->isOpen()) {
+		$v->{'ws'}->endListenAsync();
+		$v->{'ws'}->close();
+	}
+
 	if ($v->{'trackWS'} && $v->{'trackWS'}->isOpen()) {
 		$v->{'trackWS'}->send('{"actions":[{"type":"unsubscribe","stream_id":"' . $v->{'stationId'} . '"}]}');
 		$v->{'trackWS'}->close();
@@ -200,16 +211,22 @@ sub setM3U8Array {
 	my @arr = @{$v->{'m3u8Arr'} };
 
 	main::DEBUGLOG && $log->is_debug && $log->debug('starting ' . ((scalar @arr) - 1));
-	for ( my $i = ((scalar @arr) - 1) ; $i >= 6 ; $i -= 2 ) {
-		main::DEBUGLOG && $log->is_debug && $log->debug('comparing ' . substr($arr[$i],0,13) . ' and ' . $fulltime);
-		if (int(substr($arr[$i],0,13)) < $fulltime) {
+
+	# only look at segment lines. Stepping back by 2 from the last line landed on the
+	# #EXTINF lines when a playlist ends with #EXT-X-ENDLIST (finished programme), which then got
+	# requested as a segment URL and gave 404s.
+	my $firstSeg = 0;
+	for ( my $i = ((scalar @arr) - 1) ; $i >= 6 ; $i-- ) {
+		my $e = _segEpoch( $arr[$i] ) or next;
+		$firstSeg = $i;
+		main::DEBUGLOG && $log->is_debug && $log->debug('comparing ' . $e . ' and ' . $fulltime);
+		if ( $e < $fulltime ) {
 			main::DEBUGLOG && $log->is_debug && $log->debug('Found it ' . $i . ' had ' . $arr[$i] . ' and ' . $fulltime);
 			$v->{'arrayPlace'} = $i;
 			return;
 		}
-		main::INFOLOG && $log->is_info && $log->info('Not Found it ' . $i);
 	}
-	$v->{'arrayPlace'} = 6; #set it to start
+	$v->{'arrayPlace'} = $firstSeg || 6; #set it to start (first segment)
 
 	return;
 }
@@ -295,19 +312,6 @@ sub new {
 		}
 	}
 
-	my $connected = 0;
-	my $ws = Plugins::GlobalPlayerUK::simpleAsyncWS->new( 'wss://metadata.musicradio.com/v2/now-playing',
-		sub {
-			main::DEBUGLOG && $log->is_debug && $log->debug("Connect Succeeeded");	
-			$connected = 1;		
-		},
-		sub {
-			$log->error("Failed to Connect to web socket");
-			return;
-		},
-
-	);
-
 	my $heraldid = _getItemId($masterUrl);
 	my $bufferLength = getBufferLength();
 
@@ -342,8 +346,14 @@ sub new {
 		'isContinue' => $props->{isContinue},   #Indicator that we are continueing to the next live programme (track)
 		'setTimings' => 0,		#Indicator that we have set the current programme timings
 		'headers'	=> 0,		#M3U8 headers for http checking
-		'ws' => $ws,			# The web socket where we get the programme information
+		'ws' => 0,			# The web socket where we get the programme information (set by _startMetaWS)
+		'wsRetries' => 0,		# programme web socket connection attempts that failed
+		'closed' => 0,			# set when LMS closes this stream, stops retries
+		'retryAt' => 0,			# earliest time for the next segment / playlist retry
+		'lastSegEpoch' => 0,		# epoch (ms) of the last segment delivered to the player
+		'realign' => 0,			# re-find our place by epoch in the next playlist read
 		'trackWS' => 0,			# The web socket where we get the track information
+		'trackWSRetries' => 0,		# failed track web socket connects in a row
 		'trackData' => '',		# Where we hold the track data
 		'lastTrackData' => time(),	# Time we got the last track
 		'isSeeking' => $isSeeking,	# Are we starting as a result of a seek
@@ -354,11 +364,41 @@ sub new {
 	};
 
 	#Kick off looking for m3u8
+	$self->_startMetaWS();
+
+	return $self;
+}
+
+
+# Connect to the programme web socket and subscribe. On failure (connect failed,
+# or the socket breaks before we have the m3u8) retry with back-off instead of giving up,
+# which previously left the stream waiting forever for data that never came.
+sub _startMetaWS {
+	my $self = shift;
+	my $v    = $self->vars;
+
+	return if $v->{'havem3u8'} || $v->{'closed'};
+
+	my $heraldid  = $v->{'stationId'};
+	my $connected = 0;
+
+	my $ws = Plugins::GlobalPlayerUK::simpleAsyncWS->new( 'wss://metadata.musicradio.com/v2/now-playing',
+		sub {
+			main::DEBUGLOG && $log->is_debug && $log->debug("Connect Succeeeded");
+			$connected = 1;
+		},
+		sub {
+			$log->error("Failed to Connect to web socket");
+			return;
+		},
+	);
+	$v->{'ws'} = $ws;
 
 	if ($connected) {
+		$v->{'wsRetries'} = 0;
 		$ws->send('{"actions":[{"type":"subscribe","service":"' . $heraldid . '"}]}');
 
-		$ws->listenAsync(			
+		$ws->listenAsync(
 			sub {
 				my $readin = shift;
 				main::DEBUGLOG && $log->is_debug && $log->debug("message arrived");
@@ -369,13 +409,67 @@ sub new {
 				}
 			},
 			sub {
-				$log->warn("Failed to read WebSocket for Track Meta Data");
+				$log->warn("Failed to read WebSocket for programme meta data");
+				$self->_retryMetaWS() if !$v->{'havem3u8'};
 			},
 		);
-
+	} else {
+		$self->_retryMetaWS();
 	}
 
-	return $self;
+	return;
+}
+
+
+sub _retryMetaWS {
+	my $self = shift;
+	my $v    = $self->vars;
+
+	return if $v->{'havem3u8'} || $v->{'closed'};
+
+	if ($v->{'ws'}) {
+		$v->{'ws'}->endListenAsync();
+		$v->{'ws'}->close() if $v->{'ws'}->isOpen();
+	}
+	$v->{'ws'} = 0;
+
+	$v->{'wsRetries'}++;
+	my $delay = min( WS_RETRY_MAX_DELAY, 2 ** ($v->{'wsRetries'} - 1) );   # 1, 2, 4, 8, 15, 15 ...
+	$log->warn("Programme web socket not available, retry $v->{'wsRetries'} in $delay s");
+
+	Slim::Utils::Timers::killTimers($self, \&_startMetaWS);
+	Slim::Utils::Timers::setTimer($self, time() + $delay, \&_startMetaWS);
+
+	return;
+}
+
+
+# back-off for segment and playlist retries: 1, 2, 4, 8, 8, 8 s
+sub _retryDelay {
+	my $count = shift;
+	return min( RETRY_MAX_DELAY, 2 ** ($count - 1) );
+}
+
+
+# epoch in ms from a segment line (file name starts with a 13 digit epoch), 0 if not a segment
+sub _segEpoch {
+	my $line = shift // '';
+	return ( $line =~ m{(?:^|/)(\d{13})[^/]*$} ) ? $1 + 0 : 0;
+}
+
+
+# index of the first segment newer than $epochMs. If there is none yet, return a
+# position just past the last segment, so sysread waits for the next playlist refresh.
+sub _placeAfterEpoch {
+	my ( $arr, $epochMs ) = @_;
+	my $lastSeg = 0;
+
+	for ( my $i = 6 ; $i < scalar @$arr ; $i++ ) {
+		my $e = _segEpoch( $arr->[$i] ) or next;
+		return $i if $e > $epochMs;
+		$lastSeg = $i;
+	}
+	return $lastSeg ? $lastSeg + 2 : 6;
 }
 
 
@@ -383,6 +477,8 @@ sub trackMetaData {
 	my $self = shift;
 	my $v   = $self->vars;
 	my $connected = 0;
+
+	return if $v->{'closed'};    # stream already closed by LMS
 
 	#Do we have a websocket ?
 	if (!$v->{'trackWS'}) {
@@ -398,6 +494,7 @@ sub trackMetaData {
 		);
 
 		if ($connected) {
+			$v->{'trackWSRetries'} = 0;
 			$v->{'trackWS'}->send('{"actions":[{"type":"subscribe","service":"' . $v->{'stationId'} . '"}]}');			
 			$v->{'trackWS'}->listenAsync(
 				sub {
@@ -415,9 +512,20 @@ sub trackMetaData {
 						Slim::Utils::Timers::setTimer($self, time() + 30, \&trackMetaData);
 				}
 			);
+			Slim::Utils::Timers::killTimers($self, \&sendHeartBeat);    # no duplicate heartbeat timers after a reconnect
 			$self->sendHeartBeat() if $connected;
 		} else {
 			$log->error("Could not listen for track meta data ");
+
+			# drop the failed socket (it blocked any later attempt) and retry with back-off,
+			# instead of showing only the programme info until the next programme
+			$v->{'trackWS'}->close() if $v->{'trackWS'}->isOpen();
+			$v->{'trackWS'} = 0;
+			$v->{'trackWSRetries'}++;
+			my $delay = min( TRACK_WS_MAX_DELAY, 5 * 2 ** ($v->{'trackWSRetries'} - 1) );    # 5, 10, 20, 40, 60 ...
+			$log->warn("Track meta data web socket not available, retry $v->{'trackWSRetries'} in $delay s");
+			Slim::Utils::Timers::killTimers($self, \&trackMetaData);
+			Slim::Utils::Timers::setTimer($self, time() + $delay, \&trackMetaData);
 		}
 		
 	}
@@ -454,6 +562,7 @@ sub inboundTrackMetaData {
 			$v->{'setTimings'} = 0;			
 
 			$v->{'onlyMaster'} = 1;
+			$v->{'realign'} = 1;    # re-find position by time once the real playlist is read
 		}
 
 		if ( $json->{'now_playing'}->{'type'} eq 'track') {
@@ -633,7 +742,8 @@ sub sysread {
 			if (   length $v->{'outBuf'} < MIN_OUT
 				&& !$v->{'fetching'}
 				&& $v->{'streaming'}
-				&& ($v->{'arrayPlace'} < scalar @m3u8arr ) ) {
+				&& ($v->{'arrayPlace'} < scalar @m3u8arr )
+				&& ( time() >= $v->{'retryAt'} ) ) {    # honour retry back-off
 				main::DEBUGLOG && $log->is_debug && $log->debug("Getting more data");
 				$v->{'fetching'} = 1;
 
@@ -670,6 +780,8 @@ sub sysread {
 
 					$self->setTimings((($v->{'arrayPlace'} - 6) / 2) * CHUNK_SECONDS );
 					$v->{'setTimings'} = 1;
+
+
 					if (!$v->{'isSeeking'} ) {
 
 						# start listening to track meta data in 15 seconds to give time to see programme
@@ -683,7 +795,23 @@ sub sysread {
 					$v->{'setTimings'} = 1;
 				}
 
-				my $url = _replaceUrl($v->{'m3u8'},$m3u8arr[$v->{'arrayPlace'}]);
+				if ( $v->{'arrayPlace'} >= scalar @m3u8arr ) {
+					# resumed at the live edge: next segment not published yet, wait for refresh
+					main::DEBUGLOG && $log->is_debug && $log->debug("No segment at $v->{'arrayPlace'} yet, waiting for playlist refresh");
+					$v->{'fetching'} = 0;
+				} else {
+
+				my $segLine = $m3u8arr[$v->{'arrayPlace'}];
+
+				# safety net: never request a tag line (#...) as a segment, step to the next line
+				if ( !_segEpoch($segLine) && $segLine =~ /^#/ ) {
+					main::DEBUGLOG && $log->is_debug && $log->debug("Line $v->{'arrayPlace'} is not a segment ($segLine), moving on");
+					$v->{'arrayPlace'}++;
+					$v->{'fetching'} = 0;
+					$! = EINTR;
+					return undef;
+				}
+				my $url = _replaceUrl($v->{'m3u8'},$segLine);
 				main::DEBUGLOG && $log->is_debug && $log->debug("Now at  $v->{'arrayPlace'} ending at $v->{'lastArr'} ");
 				main::DEBUGLOG && $log->is_debug && $log->debug("Getting $url");
 
@@ -703,11 +831,17 @@ sub sysread {
 				
 						$v->{'inBuf'} .= substr(${ $http->contentRef }, $bytesused, $availbytes);
 
+						# remember what the player has received, survives into the next track
+						if ( my $ep = _segEpoch($segLine) ) {
+							$v->{'lastSegEpoch'} = $ep;
+						}
+
 						if ($v->{'arrayPlace'} > $v->{'lastArr'}) {
 							main::DEBUGLOG && $log->is_debug && $log->debug("Last item end streaming $v->{'lastArr'} ");
 							$v->{'streaming'} = 0;
 						}
 						$v->{'retryCount'} = 0;
+						$v->{'retryAt'} = 0;
 						$v->{'fetching'} = 0;
 					},
 
@@ -720,7 +854,10 @@ sub sysread {
 							$log->error("Failed to connect to $url ($_[1]) retry count exceeded ending stream");
 							$v->{'streaming'} = 0;
 						} else {
-							$log->info("Failed to connect to $url ($_[1]) retrying...");
+							# wait before retrying instead of hammering the CDN immediately
+							my $delay = _retryDelay($v->{'retryCount'});
+							$log->warn("Failed to connect to $url ($_[1]) retry $v->{'retryCount'} in $delay s");
+							$v->{'retryAt'} = time() + $delay;
 							$v->{'arrayPlace'} -= 2;
 						}
 
@@ -728,6 +865,7 @@ sub sysread {
 
 					}
 				)->get($url,'User-Agent' => $uaString);
+				}    # end of "segment available" block
 			}
 		}
 	}
@@ -746,7 +884,7 @@ sub sysread {
 		return $bytes;
 	} elsif ( $v->{'streaming'} ) {
 		if ($v->{'havem3u8'}) {
-			if (!$v->{'fetching'} && $v->{'onlyMaster'}) {
+			if (!$v->{'fetching'} && $v->{'onlyMaster'} && ( time() >= $v->{'retryAt'} ) ) {    # back-off
 				$v->{'fetching'} = 1;
 				_getRealM3u8(
 					$v->{'m3u8'},
@@ -755,17 +893,27 @@ sub sysread {
 						$v->{'m3u8'} = $realM3u8;
 						$v->{'onlyMaster'} = 0;
 						main::DEBUGLOG && $log->is_debug && $log->debug("Have real m3u8 $realM3u8");
+						$v->{'retryCount'} = 0;
+						$v->{'retryAt'} = 0;
 						$v->{'fetching'} = 0;
 					},
 					sub {
-						$log->error("failed to get M3u8 playlist");
+						# retry the master playlist with back-off instead of ending the stream at once
+						$v->{'retryCount'}++;
+						if ($v->{'retryCount'} > RETRY_LIMIT) {
+							$log->error("failed to get M3u8 playlist, retry count exceeded ending stream");
+							$v->{'streaming'} = 0;
+						} else {
+							my $delay = _retryDelay($v->{'retryCount'});
+							$log->warn("failed to get M3u8 playlist, retry $v->{'retryCount'} in $delay s");
+							$v->{'retryAt'} = time() + $delay;
+						}
 						$v->{'fetching'} = 0;
-						$v->{'streaming'} = 0;
 					}
 				);
 
 			} else {
-				if ( !$v->{'fetching'} && (!$v->{'m3u8Arr'} || (($v->{'arrayPlace'} > scalar @m3u8arr) && ( ($v->{'lastm3u8'} + $v->{'m3u8Delay'}) < time() ))) )  {
+				if ( !$v->{'fetching'} && (!$v->{'m3u8Arr'} || (($v->{'arrayPlace'} >= scalar @m3u8arr) && ( ($v->{'lastm3u8'} + $v->{'m3u8Delay'}) < time() ))) )  {    # >= : also refresh when exactly at the end
 					main::DEBUGLOG && $log->is_debug && $log->debug('Getting Fresh M3u8 ' . Time::HiRes::time());
 					$v->{'fetching'} = 1;
 					$self->readM3u8(
@@ -776,10 +924,20 @@ sub sysread {
 							$v->{'m3u8Arr'} =$in;
 							$v->{'lastm3u8'} = time();
 
+							# after switching from the temporary to the real programme playlist the
+							# line numbers no longer match, so find our place again by segment time
+							if ( $v->{'realign'} ) {
+								$v->{'realign'} = 0;
+								my $old = $v->{'arrayPlace'};
+								$v->{'arrayPlace'} = $v->{'lastSegEpoch'} ? _placeAfterEpoch( $in, $v->{'lastSegEpoch'} ) : 6;
+								$v->{'setTimings'} = 0;
+								$log->warn("Realigned in real programme playlist from position $old to $v->{'arrayPlace'}");
+							}
+
 							my @lastCheckArr = @{$v->{'m3u8Arr'}};
 							main::DEBUGLOG && $log->is_debug && $log->debug('last item  ' . $lastCheckArr[-1]);
 
-							if ($lastCheckArr[-1] eq END_OF_M3U8) {
+							if (@lastCheckArr && ($lastCheckArr[-1] // '') eq END_OF_M3U8) {    # empty playlist
 								main::DEBUGLOG && $log->is_debug && $log->debug('New last array from ' . $v->{'lastArr'});
 								$v->{'lastArr'} = (scalar @lastCheckArr) - 2;
 								main::DEBUGLOG && $log->is_debug && $log->debug('setting last array to ' . $v->{'lastArr'});
@@ -789,14 +947,14 @@ sub sysread {
 								}
 
 							} else {
-								if ( $v->{'lastArraySize'} == scalar $v->{'m3u8Arr'} ) {
+								if ( $v->{'lastArraySize'} == scalar @{ $v->{'m3u8Arr'} } ) {    # count elements, not the reference
 									main::DEBUGLOG && $log->is_debug && $log->debug('Same array size ' . $v->{'lastArraySize'} );
 									$v->{'m3u8Delay'} = 2;
 								} else {
 									main::DEBUGLOG && $log->is_debug && $log->debug('standard m3u8 wait');
 									$v->{'m3u8Delay'} = 9;
 								}
-								$v->{'lastArraySize'} = scalar $v->{'m3u8Arr'};
+								$v->{'lastArraySize'} = scalar @{ $v->{'m3u8Arr'} };
 							}
 							$v->{'fetching'} = 0;
 
