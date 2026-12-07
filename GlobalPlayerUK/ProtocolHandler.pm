@@ -211,16 +211,22 @@ sub setM3U8Array {
 	my @arr = @{$v->{'m3u8Arr'} };
 
 	main::DEBUGLOG && $log->is_debug && $log->debug('starting ' . ((scalar @arr) - 1));
-	for ( my $i = ((scalar @arr) - 1) ; $i >= 6 ; $i -= 2 ) {
-		main::DEBUGLOG && $log->is_debug && $log->debug('comparing ' . substr($arr[$i],0,13) . ' and ' . $fulltime);
-		if (int(substr($arr[$i],0,13)) < $fulltime) {
+
+	# only look at segment lines. Stepping back by 2 from the last line landed on the
+	# #EXTINF lines when a playlist ends with #EXT-X-ENDLIST (finished programme), which then got
+	# requested as a segment URL and gave 404s.
+	my $firstSeg = 0;
+	for ( my $i = ((scalar @arr) - 1) ; $i >= 6 ; $i-- ) {
+		my $e = _segEpoch( $arr[$i] ) or next;
+		$firstSeg = $i;
+		main::DEBUGLOG && $log->is_debug && $log->debug('comparing ' . $e . ' and ' . $fulltime);
+		if ( $e < $fulltime ) {
 			main::DEBUGLOG && $log->is_debug && $log->debug('Found it ' . $i . ' had ' . $arr[$i] . ' and ' . $fulltime);
 			$v->{'arrayPlace'} = $i;
 			return;
 		}
-		main::INFOLOG && $log->is_info && $log->info('Not Found it ' . $i);
 	}
-	$v->{'arrayPlace'} = 6; #set it to start
+	$v->{'arrayPlace'} = $firstSeg || 6; #set it to start (first segment)
 
 	return;
 }
@@ -344,6 +350,8 @@ sub new {
 		'wsRetries' => 0,		# programme web socket connection attempts that failed
 		'closed' => 0,			# set when LMS closes this stream, stops retries
 		'retryAt' => 0,			# earliest time for the next segment / playlist retry
+		'lastSegEpoch' => 0,		# epoch (ms) of the last segment delivered to the player
+		'realign' => 0,			# re-find our place by epoch in the next playlist read
 		'trackWS' => 0,			# The web socket where we get the track information
 		'trackWSRetries' => 0,		# failed track web socket connects in a row
 		'trackData' => '',		# Where we hold the track data
@@ -443,6 +451,28 @@ sub _retryDelay {
 }
 
 
+# epoch in ms from a segment line (file name starts with a 13 digit epoch), 0 if not a segment
+sub _segEpoch {
+	my $line = shift // '';
+	return ( $line =~ m{(?:^|/)(\d{13})[^/]*$} ) ? $1 + 0 : 0;
+}
+
+
+# index of the first segment newer than $epochMs. If there is none yet, return a
+# position just past the last segment, so sysread waits for the next playlist refresh.
+sub _placeAfterEpoch {
+	my ( $arr, $epochMs ) = @_;
+	my $lastSeg = 0;
+
+	for ( my $i = 6 ; $i < scalar @$arr ; $i++ ) {
+		my $e = _segEpoch( $arr->[$i] ) or next;
+		return $i if $e > $epochMs;
+		$lastSeg = $i;
+	}
+	return $lastSeg ? $lastSeg + 2 : 6;
+}
+
+
 sub trackMetaData {
 	my $self = shift;
 	my $v   = $self->vars;
@@ -532,6 +562,7 @@ sub inboundTrackMetaData {
 			$v->{'setTimings'} = 0;			
 
 			$v->{'onlyMaster'} = 1;
+			$v->{'realign'} = 1;    # re-find position by time once the real playlist is read
 		}
 
 		if ( $json->{'now_playing'}->{'type'} eq 'track') {
@@ -764,7 +795,23 @@ sub sysread {
 					$v->{'setTimings'} = 1;
 				}
 
-				my $url = _replaceUrl($v->{'m3u8'},$m3u8arr[$v->{'arrayPlace'}]);
+				if ( $v->{'arrayPlace'} >= scalar @m3u8arr ) {
+					# resumed at the live edge: next segment not published yet, wait for refresh
+					main::DEBUGLOG && $log->is_debug && $log->debug("No segment at $v->{'arrayPlace'} yet, waiting for playlist refresh");
+					$v->{'fetching'} = 0;
+				} else {
+
+				my $segLine = $m3u8arr[$v->{'arrayPlace'}];
+
+				# safety net: never request a tag line (#...) as a segment, step to the next line
+				if ( !_segEpoch($segLine) && $segLine =~ /^#/ ) {
+					main::DEBUGLOG && $log->is_debug && $log->debug("Line $v->{'arrayPlace'} is not a segment ($segLine), moving on");
+					$v->{'arrayPlace'}++;
+					$v->{'fetching'} = 0;
+					$! = EINTR;
+					return undef;
+				}
+				my $url = _replaceUrl($v->{'m3u8'},$segLine);
 				main::DEBUGLOG && $log->is_debug && $log->debug("Now at  $v->{'arrayPlace'} ending at $v->{'lastArr'} ");
 				main::DEBUGLOG && $log->is_debug && $log->debug("Getting $url");
 
@@ -783,6 +830,11 @@ sub sysread {
 						my $availbytes = (length(${ $http->contentRef }) - $bytesused);
 				
 						$v->{'inBuf'} .= substr(${ $http->contentRef }, $bytesused, $availbytes);
+
+						# remember what the player has received, survives into the next track
+						if ( my $ep = _segEpoch($segLine) ) {
+							$v->{'lastSegEpoch'} = $ep;
+						}
 
 						if ($v->{'arrayPlace'} > $v->{'lastArr'}) {
 							main::DEBUGLOG && $log->is_debug && $log->debug("Last item end streaming $v->{'lastArr'} ");
@@ -813,6 +865,7 @@ sub sysread {
 
 					}
 				)->get($url,'User-Agent' => $uaString);
+				}    # end of "segment available" block
 			}
 		}
 	}
@@ -860,7 +913,7 @@ sub sysread {
 				);
 
 			} else {
-				if ( !$v->{'fetching'} && (!$v->{'m3u8Arr'} || (($v->{'arrayPlace'} > scalar @m3u8arr) && ( ($v->{'lastm3u8'} + $v->{'m3u8Delay'}) < time() ))) )  {
+				if ( !$v->{'fetching'} && (!$v->{'m3u8Arr'} || (($v->{'arrayPlace'} >= scalar @m3u8arr) && ( ($v->{'lastm3u8'} + $v->{'m3u8Delay'}) < time() ))) )  {    # >= : also refresh when exactly at the end
 					main::DEBUGLOG && $log->is_debug && $log->debug('Getting Fresh M3u8 ' . Time::HiRes::time());
 					$v->{'fetching'} = 1;
 					$self->readM3u8(
@@ -871,10 +924,20 @@ sub sysread {
 							$v->{'m3u8Arr'} =$in;
 							$v->{'lastm3u8'} = time();
 
+							# after switching from the temporary to the real programme playlist the
+							# line numbers no longer match, so find our place again by segment time
+							if ( $v->{'realign'} ) {
+								$v->{'realign'} = 0;
+								my $old = $v->{'arrayPlace'};
+								$v->{'arrayPlace'} = $v->{'lastSegEpoch'} ? _placeAfterEpoch( $in, $v->{'lastSegEpoch'} ) : 6;
+								$v->{'setTimings'} = 0;
+								$log->warn("Realigned in real programme playlist from position $old to $v->{'arrayPlace'}");
+							}
+
 							my @lastCheckArr = @{$v->{'m3u8Arr'}};
 							main::DEBUGLOG && $log->is_debug && $log->debug('last item  ' . $lastCheckArr[-1]);
 
-							if ($lastCheckArr[-1] eq END_OF_M3U8) {
+							if (@lastCheckArr && ($lastCheckArr[-1] // '') eq END_OF_M3U8) {    # empty playlist
 								main::DEBUGLOG && $log->is_debug && $log->debug('New last array from ' . $v->{'lastArr'});
 								$v->{'lastArr'} = (scalar @lastCheckArr) - 2;
 								main::DEBUGLOG && $log->is_debug && $log->debug('setting last array to ' . $v->{'lastArr'});
@@ -884,14 +947,14 @@ sub sysread {
 								}
 
 							} else {
-								if ( $v->{'lastArraySize'} == scalar $v->{'m3u8Arr'} ) {
+								if ( $v->{'lastArraySize'} == scalar @{ $v->{'m3u8Arr'} } ) {    # count elements, not the reference
 									main::DEBUGLOG && $log->is_debug && $log->debug('Same array size ' . $v->{'lastArraySize'} );
 									$v->{'m3u8Delay'} = 2;
 								} else {
 									main::DEBUGLOG && $log->is_debug && $log->debug('standard m3u8 wait');
 									$v->{'m3u8Delay'} = 9;
 								}
-								$v->{'lastArraySize'} = scalar $v->{'m3u8Arr'};
+								$v->{'lastArraySize'} = scalar @{ $v->{'m3u8Arr'} };
 							}
 							$v->{'fetching'} = 0;
 
