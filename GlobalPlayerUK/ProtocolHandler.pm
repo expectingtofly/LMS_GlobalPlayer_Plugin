@@ -48,7 +48,11 @@ use constant END_OF_M3U8 => '#EXT-X-ENDLIST';
 use constant RETRY_LIMIT => 6;            # was 3, now with back-off (1+2+4+8+8+8 = 31 s total)
 use constant RETRY_MAX_DELAY => 8;        # max seconds between segment / playlist retries
 use constant WS_RETRY_MAX_DELAY => 15;    # max seconds between programme web socket retries
+use constant RESUME_WINDOW => 600;        # resume after the last delivered segment if it is at most this old (s)
+use constant PAUSE_MAX => 12600;           # resume a pause only if the position is at most this old (s); Global keeps ~4 h
+use constant NEXT_LIVE_MARGIN => 90;       # at a programme change, go live when more than buffer + this behind (s)
 use constant END_OVERHANG => 20;           # deliver this many seconds past the programme end (s)
+use constant NEXT_WINDOW => 300;          # our own end-of-track mark is only valid this long (s)
 use constant TRACK_WS_MAX_DELAY => 60;    # max seconds between track meta data web socket retries
 
 
@@ -121,7 +125,21 @@ sub getNextTrack {
 
 	main::INFOLOG && $log->is_info && $log->info("Request for next track " . $masterUrl);
 	my $props = $song->pluginData('props');
-	if ($props && !$props->{returnToLive}) {
+
+	# only continue with the next programme (or resume) when this plugin ended the
+	# previous track itself, recently. Any other (re)start, e.g. play after stop or after the
+	# radio comes out of standby, starts live.
+	# LMS pluginData() stores one key per call, so the mark is a single hash ref
+	my $mark      = $song->pluginData('endMark') || {};
+	my $endReason = $mark->{reason} || '';
+	my $endTime   = $mark->{time} || 0;
+	$song->pluginData( endMark => {} );
+	my $ownEnd = ( $endReason && ( time() - $endTime ) < NEXT_WINDOW ) ? $endReason : '';
+	if ( $props && !$props->{returnToLive} && !$ownEnd ) {
+		$log->warn("Not an automatic programme change, starting live");
+	}
+
+	if ($props && !$props->{returnToLive} && $ownEnd) {
 		main::INFOLOG && $log->is_info && $log->info("Continue to next programme");
 		my $oldm3u8 = $props->{m3u8};
 		my $oldFinish = $props->{finish};
@@ -129,6 +147,7 @@ sub getNextTrack {
 			oldm3u8 => $oldm3u8,
 			m3u8	=>	'',
 			isContinue => 1,
+			earlyEnd => ( $ownEnd eq 'error' ) ? 1 : 0,
 			havem3u8 => 0,
 			oldFinishTime => $oldFinish,
 			schedule  => '',
@@ -174,6 +193,13 @@ sub close {
 
 
 	main::DEBUGLOG && $log->is_debug && $log->debug('close called');
+
+	# remember the broadcast time the player is at, for a resume after a pause
+	if ( $v && !$v->{'closed'} ) {
+		my $at = eval { $self->_playingBroadcastTime() };
+		# always overwrite, so an older position from an earlier close is never used
+		${*$self}{'song'}->pluginData( pausePos => $at ? { epoch => $at, at => time() } : undef ) if ${*$self}{'song'};
+	}
 
 	# stop any pending programme web socket retry and close it if still open
 	$v->{'closed'} = 1;
@@ -334,6 +360,36 @@ sub new {
 		main::DEBUGLOG && $log->is_debug && $log->debug("Restarting at beginning of track");
 	}
 
+	# a seek requested by LMS while the player reconnects (power cycle, reboot, network
+	# drop) or powers on is LMS trying to continue where it was. For live radio we go live instead.
+	# A seek by the user (rewind, scrub) does not come through these code paths and is kept.
+	my $origin = _startOrigin();
+	my $pauseEpoch = 0;
+	if ( $startTime && $origin eq 'resume-after-pause' ) {
+		# Resume where the player was paused, as long as that is in the programme that is
+		# still on and Global still has the audio. The position is the broadcast time the player was
+		# playing when LMS closed the stream (recorded in close()), not LMS's elapsed time, which is only
+		# an estimate. The next programme change then goes back to live.
+		my $pp = $song->pluginData('pausePos');
+		my $finish = str2time( $props->{'finish'} || '' ) || 0;
+		if ( ref $pp eq 'HASH' && $pp->{'epoch'} && $finish > time() && ( time() - $pp->{'epoch'} ) < PAUSE_MAX ) {
+			$pauseEpoch = int( $pp->{'epoch'} * 1000 );
+			my @t = localtime( int $pp->{'epoch'} );
+			$log->warn( sprintf( "Resume after pause at broadcast time %02d:%02d:%02d", @t[ 2, 1, 0 ] ) );
+		} else {
+			$log->warn("Resume after pause: programme has ended or position unknown, starting live");
+		}
+		$song->pluginData( pausePos => undef );
+		$startTime = 0;
+		$isSeeking = 0;
+	} elsif ($startTime && _calledFromReconnectOrPowerOn()) {
+		# also after a pause: LMS closes the stream once the player buffer is full and
+		# then seeks back to the pause position on resume, which played the radio minutes behind live
+		$log->warn("Start requested by $origin, ignoring resume position $startTime s and starting live");
+		$startTime = 0;
+		$isSeeking = 0;
+	}
+
 	if ($startTime) {
 		main::DEBUGLOG && $log->is_debug && $log->debug("Proposed Seek $startTime  -  offset $seekdata->{'timeOffset'}   ");
 
@@ -349,11 +405,20 @@ sub new {
 	my $heraldid = _getItemId($masterUrl);
 	my $bufferLength = getBufferLength();
 
+	my $resumeEpoch = 0;
 	if ($props->{isContinue} && (str2time($props->{'oldFinishTime'}) > time() ) ) {
 		main::DEBUGLOG && $log->is_debug && $log->debug("The last track didn't complete properly for some reason");
 		$props->{isContinue} = 0;
 		$props->{oldFinishTime} = '';
 		$song->pluginData( props   => $props );
+
+		# continue right after the last segment the player received, instead of
+		# jumping back to "live minus buffer" (which replays audio the player already has)
+		my $last = $song->pluginData('lastSegEpoch') || 0;
+		if ( $props->{earlyEnd} && $last && !$startTime && ( (time() * 1000) - $last ) < (RESUME_WINDOW * 1000) ) {    # only after an error
+			$resumeEpoch = $last;
+			$log->warn("Previous programme stream ended early, will resume after segment $last");
+		}
 	}
 
 	${*$self}{contentType} = 'aac';
@@ -382,11 +447,15 @@ sub new {
 		'wsRetries' => 0,		# programme web socket connection attempts that failed
 		'closed' => 0,			# set when LMS closes this stream, stops retries
 		'retryAt' => 0,			# earliest time for the next segment / playlist retry
+		'resumeEpoch' => $resumeEpoch,	# resume after this segment epoch (ms) on first fetch
+		'startMode' => '',		# how the start position was chosen (for the log)
 		'lastSegEpoch' => 0,		# epoch (ms) of the last segment delivered to the player
 		'reqSegEpoch' => 0,		# epoch (ms) of the last segment requested (in flight or delivered)
 		'prevReqSegEpoch' => 0,		# value before that request, restored when it fails
 		'playlistEnded' => 0,		# the last playlist read ended with #EXT-X-ENDLIST
 		'lastLastItem' => '',		# last line of the previous playlist read
+		'segLog' => [],			# [stream position (s), broadcast time (s)] per delivered segment
+		'deliveredSecs' => 0,		# audio seconds delivered to the player in this stream
 		'progStart' => 0,		# programme start (epoch s) of the playlist being played
 		'progEnd' => 0,			# programme end (epoch s)
 		'trackWS' => 0,			# The web socket where we get the track information
@@ -394,6 +463,8 @@ sub new {
 		'trackData' => '',		# Where we hold the track data
 		'lastTrackData' => time(),	# Time we got the last track
 		'isSeeking' => $isSeeking,	# Are we starting as a result of a seek
+		'pauseEpoch' => $pauseEpoch,	# resume at this broadcast time (ms) after a pause
+		'origin' => $origin,		# which LMS code path started this stream (for the log)
 		'seekOffset'=> $startTime,	# The seek offset
 		'bufferLength' => $bufferLength,	# The preferences for how much buffer time from live edge we use
 		'm3u8Delay'	=> 8,		# The seconds between checking for new m3u8 content, this reduces if nothing new.
@@ -485,6 +556,36 @@ sub _retryMetaWS {
 sub _retryDelay {
 	my $count = shift;
 	return min( RETRY_MAX_DELAY, 2 ** ($count - 1) );
+}
+
+
+# true when we are (synchronously) inside LMS's player reconnect or power-on resume handling
+sub _calledFromReconnectOrPowerOn {
+	my $o = _startOrigin();
+	return ( $o eq 'reconnect' || $o eq 'power-on' || $o eq 'rebuffer-failed' ) ? 1 : 0;    # not after a pause
+}
+
+
+# which LMS code path asked for this stream (synchronous call stack), for the log and
+# for deciding when to ignore a requested resume position
+sub _startOrigin {
+	my @subs;
+	for ( my $i = 1 ; $i < 200 ; $i++ ) {
+		my @frame = caller($i) or last;
+		push @subs, $frame[3];
+	}
+	return 'reconnect'          if grep { /^Slim::Player::\w+::reconnect$/ } @subs;
+	return 'power-on'           if grep { $_ eq 'Slim::Player::Player::resumeOnPower' } @subs;
+	return 'resume-after-pause' if grep { $_ eq 'Slim::Player::StreamingController::_JumpOrResume' } @subs;
+	# LMS gives up rebuffering after 30 s and restarts at the elapsed song time
+	return 'rebuffer-failed'    if grep { $_ eq 'Slim::Player::Player::_buffering' } @subs;
+	return 'user-seek'          if grep { $_ eq 'Slim::Control::Commands::timeCommand' } @subs;
+	if ( my ($cmd) = map { /^Slim::Control::Commands::(\w+)Command$/ ? $1 : () } @subs ) {
+		return "command $cmd";
+	}
+	return 'next-track'         if grep { /^Slim::Player::StreamingController::(?:_RetryOrNext|_getNextTrack|_NextIfMore|_StopNextIfMore)$/ } @subs;
+	return 'lms-restart'        if grep { $_ eq 'Slim::Player::StreamingController::_JumpToTime' } @subs;
+	return 'other';
 }
 
 
@@ -657,6 +758,35 @@ sub inboundTrackMetaData {
 }
 
 
+# seconds of this stream the player has played (without the start offset LMS adds)
+sub _streamPosition {
+	my ( $client, $playing ) = @_;
+	return $client->songElapsedSeconds() if $client->can('songElapsedSeconds');
+	my $controller = $client->can('controller') ? $client->controller() : undef;
+	return undef unless $controller && $controller->can('playingSongElapsed');
+	my $offset = ( $playing->can('startOffset') ? $playing->startOffset() : $playing->{startOffset} ) || 0;
+	return $controller->playingSongElapsed() - $offset;
+}
+
+
+# broadcast time of the audio the player is playing now, from the delivered segments
+sub _playingBroadcastTime {
+	my $self    = shift;
+	my $v       = $self->vars;
+	my $client  = ${*$self}{'client'};
+	my $playing = $client->can('playingSong') ? $client->playingSong() : undef;
+	return undef unless $playing && $playing == ${*$self}{'song'} && @{ $v->{'segLog'} || [] };
+	my $pos = _streamPosition( $client, $playing );
+	return undef unless defined $pos;
+	my $hit;
+	for my $e ( @{ $v->{'segLog'} } ) {
+		last if $e->[0] > $pos;
+		$hit = $e;
+	}
+	return $hit ? $hit->[1] + ( $pos - $hit->[0] ) : undef;
+}
+
+
 sub sendHeartBeat {
 	my $self 	= shift;
 	my $v 		= $self->vars;
@@ -799,14 +929,56 @@ sub sysread {
 						main::DEBUGLOG && $log->is_debug && $log->debug("Seeking and using the time : $epoch ");
 					}
 
-					if ((!$v->{'isContinue'}) || $v->{'isSeeking'} ) {
+					my $placedByEpoch = 0;
+					if ( $v->{'pauseEpoch'} ) {
+						# resume after a pause: the segment that holds the paused position (at most
+						# one segment is heard again), if Global still has it; otherwise live
+						my ( $firstEp, $lastEp ) = ( 0, 0 );
+						for my $l (@m3u8arr) { my $e = _segEpoch($l) or next; $firstEp ||= $e; $lastEp = $e }
+						if ( $firstEp && $v->{'pauseEpoch'} >= $firstEp && $v->{'pauseEpoch'} <= $lastEp + CHUNK_SECONDS * 1000 ) {
+							$v->{'arrayPlace'} = _placeAfterEpoch( \@m3u8arr, $v->{'pauseEpoch'} - CHUNK_SECONDS * 1000 );
+							$placedByEpoch = 1;
+							$v->{'startMode'} = 'resume after pause';
+						} else {
+							$self->setM3U8Array($epoch);
+							$v->{'startMode'} = 'live (paused position no longer available)';
+						}
+					} elsif ( $v->{'resumeEpoch'} && !$v->{'isSeeking'} ) {
+						# after an early end by error start at the later of: right after the last
+						# segment the player received (no repeat), or the normal live point (no lag after a
+						# long outage; the gap is skipped)
+						if ( $v->{'resumeEpoch'} >= $epoch * 1000 ) {
+							$v->{'arrayPlace'} = _placeAfterEpoch( \@m3u8arr, $v->{'resumeEpoch'} );
+							$placedByEpoch = 1;
+							$v->{'startMode'} = 'resume after early end';
+						} else {
+							$self->setM3U8Array($epoch);
+							$v->{'startMode'} = 'live after early end (gap skipped)';
+						}
+					} elsif ((!$v->{'isContinue'}) || $v->{'isSeeking'} ) {
 						$self->setM3U8Array($epoch);
 					} else {
-						$v->{'arrayPlace'} = 6;
+						# next programme: start right after the last segment the player received.
+						# The previous track runs a few segments past the programme end, and those segments
+						# were played again when the next programme started at its first segment.
+						my $last = $song->pluginData('lastSegEpoch') || 0;
+						my $behind = $last ? time() - $last / 1000 : 0;
+						if ( $last && $behind <= $v->{'bufferLength'} + NEXT_LIVE_MARGIN ) {
+							$v->{'arrayPlace'} = _placeAfterEpoch( \@m3u8arr, $last );
+							$placedByEpoch = 1;
+							$v->{'startMode'} = 'continue with next programme after last segment';
+						} elsif ($last) {
+							# behind live (after a pause or a seek): the old programme played to its
+							# end, the new one starts live
+							$self->setM3U8Array($epoch);
+							$v->{'startMode'} = sprintf( 'live at programme change (was %d s behind)', $behind );
+						} else {
+							$v->{'arrayPlace'} = 6;
+						}
 					}
 
 					#if its the last one in the m3u8 it doesn't give enough time and you get a pause, so adjusting
-					if (!$v->{'isSeeking'} && ( $v->{'arrayPlace'} != 6) && (scalar @m3u8arr == ($v->{'arrayPlace'} + 1))) {
+					if (!$v->{'isSeeking'} && !$placedByEpoch && ( $v->{'arrayPlace'} != 6) && (scalar @m3u8arr == ($v->{'arrayPlace'} + 1))) {    # not when placed after the last delivered segment
 						$v->{'arrayPlace'} -= 2;
 						main::DEBUGLOG && $log->is_debug && $log->debug("Reducing start point to allow startup");
 					}
@@ -814,6 +986,24 @@ sub sysread {
 					$self->setTimings( $self->_secondsIn( \@m3u8arr ) );
 					$v->{'setTimings'} = 1;
 
+					# log where we start and how far that is behind live
+					{
+						my $mode = $v->{'startMode'}                         ? $v->{'startMode'}
+						         : $v->{'isSeeking'}                         ? "seek to $v->{'seekOffset'} s into programme"
+						         : $v->{'isContinue'}                        ? 'continue at start of next programme'
+						         :                                             'live';
+						my $segEp = _segEpoch( $m3u8arr[ $v->{'arrayPlace'} ] // '' );
+						if ( !$segEp ) {
+							for ( my $i = $#m3u8arr ; $i >= 6 ; $i-- ) { $segEp = _segEpoch( $m3u8arr[$i] ) and last }
+						}
+						if ($segEp) {
+							my @t = localtime( int( $segEp / 1000 ) );
+							$log->warn( sprintf( "Start (%s, %s): first segment from %02d:%02d:%02d, %d s behind live",
+								$v->{'origin'} // '?', $mode, @t[ 2, 1, 0 ], time() - $segEp / 1000 ) );
+						} else {
+							$log->warn("Start ($v->{'origin'}, $mode): no segment time available");
+						}
+					}
 
 					if (!$v->{'isSeeking'} ) {
 
@@ -871,7 +1061,12 @@ sub sysread {
 						# remember what the player has received, survives into the next track
 						if ( my $ep = _segEpoch($segLine) ) {
 							$v->{'lastSegEpoch'} = $ep;
+							$song->pluginData( lastSegEpoch => $ep );
+							# where in the stream this segment starts and when it was broadcast
+							push @{ $v->{'segLog'} }, [ $v->{'deliveredSecs'}, $ep / 1000 ];
+							shift @{ $v->{'segLog'} } while @{ $v->{'segLog'} } > 200;
 						}
+						$v->{'deliveredSecs'} += $segSecs;
 
 						# end of programme by time (a little past the programme end), not by line
 						# number: line numbers shift once the playlist is a sliding window
@@ -881,6 +1076,7 @@ sub sysread {
 							|| ( $v->{'playlistEnded'} && $v->{'arrayPlace'} >= scalar( @{ $v->{'m3u8Arr'} || [] } ) - 1 ) ) {
 							main::DEBUGLOG && $log->is_debug && $log->debug("Programme end reached, end streaming");
 							$v->{'streaming'} = 0;
+							$song->pluginData( endMark => { reason => 'programme', time => time() } );
 						}
 						$v->{'retryCount'} = 0;
 						$v->{'retryAt'} = 0;
@@ -895,6 +1091,7 @@ sub sysread {
 						if ($v->{'retryCount'} > RETRY_LIMIT) {
 							$log->error("Failed to connect to $url ($_[1]) retry count exceeded ending stream");
 							$v->{'streaming'} = 0;
+							$song->pluginData( endMark => { reason => 'error', time => time() } );
 						} else {
 							# wait before retrying instead of hammering the CDN immediately
 							my $delay = _retryDelay($v->{'retryCount'});
@@ -946,6 +1143,7 @@ sub sysread {
 						if ($v->{'retryCount'} > RETRY_LIMIT) {
 							$log->error("failed to get M3u8 playlist, retry count exceeded ending stream");
 							$v->{'streaming'} = 0;
+							$song->pluginData( endMark => { reason => 'error', time => time() } );
 						} else {
 							my $delay = _retryDelay($v->{'retryCount'});
 							$log->warn("failed to get M3u8 playlist, retry $v->{'retryCount'} in $delay s");
@@ -988,6 +1186,7 @@ sub sysread {
 								if ( $v->{'arrayPlace'} >= ( scalar @lastCheckArr ) - 1 ) {
 									main::DEBUGLOG && $log->is_debug && $log->debug('Already got last item, ending streaming');
 									$v->{'streaming'} = 0;
+									$song->pluginData( endMark => { reason => 'programme', time => time() } );
 								}
 
 							} else {
