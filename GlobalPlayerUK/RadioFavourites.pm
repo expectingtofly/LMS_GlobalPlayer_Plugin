@@ -64,9 +64,14 @@ sub getStationData {
 		sub {#Read
 			my $readin = shift;
 			main::DEBUGLOG && $log->is_debug && $log->debug("read WS : $readin");
-			my $json = decode_json($readin);
+			my $json = eval { decode_json($readin) };
 			$ws->send('{"actions":[{"type":"unsubscribe","service":"' . $stationKey . '"}]}');
 			$ws->close();
+			if ( ref $json ne 'HASH' ) {
+				$log->warn("Unreadable programme data from Global");
+				$cbError->();
+				return;
+			}
 			my $result = {
 				title =>  $json->{current_show}->{name},
 				description => '',
@@ -80,7 +85,7 @@ sub getStationData {
 		},		
 		sub {
 			$log->warn("Failed to read WebSocket");
-			$cbError>();
+			$cbError->();    # was '$cbError>()', a comparison that never called it
 		}
 	);
 		
