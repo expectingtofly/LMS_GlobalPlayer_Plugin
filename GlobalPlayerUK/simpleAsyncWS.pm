@@ -24,6 +24,11 @@ use Data::Dumper;
 
 use Slim::Utils::Log;
 use Slim::Utils::Prefs;
+use Slim::Utils::Timers;
+use Slim::Networking::Select;
+use Slim::Networking::Async;
+use Slim::Networking::Async::Socket;
+use Errno ();
 
 my $log = logger('plugin.globalplayeruk');
 
@@ -58,10 +63,20 @@ sub isOpen {
 sub close {
 	my ($self) = @_;
 
-	main::INFOLOG && $log->is_info && $log->info("Close web socket connect with status: " . $self->{tcp_socket}->connected() );
+	# asynchronous connection: stop a pending connect or close the open socket
+	if ( $self->{async} ) {
+		$self->{closed} = 1;
+		$self->{continue_listening} = 0;
+		$self->{client}->disconnect if $self->{client} && $self->{socket_open};
+		$self->_asyncTeardown();
+		return;
+	}
+
+	# tolerate a socket that was never opened
+	main::INFOLOG && $log->is_info && $log->info("Close web socket connect with status: " . ($self->{tcp_socket} ? ($self->{tcp_socket}->connected() // 0) : 'never opened') );
 
 	$self->{continue_listening} = 0;
-	$self->{client}->disconnect;
+	$self->{client}->disconnect if $self->{client};
 	$self->{tcp_socket}->close if $self->{socket_open};
 	$self->{socket_open} =0;
 
@@ -109,15 +124,26 @@ sub _connect {
 			PeerPort => "$proto($port)",
 			Proto => 'tcp',
 			Blocking => 1,
+			Timeout => 10,    # never block LMS longer than this on connect
 			SSL_startHandshake => 1,
-		) or $cbConnectFailed->("Failed to connect to socket: $!,$SSL_ERROR");
+		);
 	} else {
 		$self->{tcp_socket} = IO::Socket::INET->new(
 			PeerAddr => $host,
 			PeerPort => "$proto($port)",
 			Proto => 'tcp',
 			Blocking => 1,
-		) or $cbConnectFailed->("Failed to connect to socket: $!");
+			Timeout => 10,
+		);
+	}
+
+	# stop here if the socket could not be opened, instead of carrying on with an
+	# undefined socket (which marked the connection as open and called the failure callback twice)
+	if (!$self->{tcp_socket}) {
+		my $err = ($proto eq 'wss') ? "$!,$IO::Socket::SSL::SSL_ERROR" : "$!";
+		$self->{socket_open} = 0;
+		$cbConnectFailed->("Failed to connect to socket: $err");
+		return;
 	}
 
 
@@ -182,8 +208,22 @@ sub _connect {
 	$self->{client}->connect;
 
 	# read until handshake is complete.
+	# with a deadline: a server that accepts the connection but never answers
+	# the handshake would otherwise block LMS indefinitely
+	my $deadline = time() + 10;
+	my $sel      = IO::Select->new( $self->{tcp_socket} );
 	while (!$self->{client}->{hs}->is_done){
 		my $recv_data;
+
+		my $left = $deadline - time();
+		my $sslPending = ( $proto eq 'wss' ) && $self->{tcp_socket}->pending;
+		if ( !$sslPending && ( $left <= 0 || !$sel->can_read($left) ) ) {
+			$log->error("No web socket handshake answer from $host within 10 s");
+			$self->{socket_open} = 0;
+			$self->{tcp_socket}->close;
+			$cbConnectFailed->("WS Handshake timed out");
+			return;
+		}
 
 		my $bytes_read = sysread $self->{tcp_socket}, $recv_data, 16384;
 
@@ -207,6 +247,12 @@ sub _connect {
 sub _read {
 	my ($self, $buf) = @_;
 
+	# a message that arrives together with the handshake, before anyone listens,
+	# is kept for listenAsync() instead of calling an unset callback (which died)
+	if ( ref $self->{cb_Read} ne 'CODE' ) {
+		push @{ $self->{early} }, $buf;
+		return;
+	}
 	$self->{cb_Read}->($buf);
 
 	return;
@@ -232,6 +278,14 @@ sub listenAsync {
 	$self->{cb_Read_Failed} = $cbReadFailed;
 
 	$self->{continue_listening} = 1;
+
+	# messages that arrived together with the handshake are delivered now
+	while ( $self->{continue_listening} && @{ $self->{early} || [] } ) {
+		$cbRead->( shift @{ $self->{early} } );
+	}
+
+	# asynchronous connection: LMS calls us when data arrives, no polling
+	return if $self->{async};
 
 	$self->_receiveAsync();
 
@@ -345,13 +399,333 @@ sub _continueListen {
 }
 
 
+
+# ---------------------------------------------------------------------------------------------
+# Asynchronous connection. DNS (LMS's async resolver), the TCP connect and the TLS
+# handshake do not block the server, and once connected LMS calls us when data arrives instead of
+# polling every second. connectAsync() returns at once; $cbConnected->($ws) is called when the
+# WebSocket handshake is done, $cbConnectFailed->($reason) when it cannot be set up.
+# If the asynchronous path fails before the handshake, it falls back once to the blocking
+# connect above (as before this change), so it can never do worse than the old code.
+# The blocking new() is also kept for callers that need it (radio favourites lookup).
+
+use constant ASYNC_TIMEOUT => 10;
+
+sub connectAsync {
+	my ( $class, $url, $cbConnected, $cbConnectFailed ) = @_;
+
+	my $self = bless {
+		client             => 0,
+		tcp_socket         => 0,
+		socket_open        => 0,
+		pong_count         => 0,
+		continue_listening => 0,
+		cb_Read            => 0,
+		cb_Read_Failed     => 0,
+		async              => 1,
+		closed             => 0,
+		url                => $url,
+		cb_Connected       => $cbConnected,
+		cb_ConnectFailed   => $cbConnectFailed,
+	}, $class;
+
+	my ( $proto, $host, $port ) = _parseUrl($url);
+	if ( !$host ) {
+		$log->warn("Failed to parse $url");
+		delete $self->{cb_ConnectFailed};
+		$cbConnectFailed->("Failed to parse $url");
+		return $self;
+	}
+	@{$self}{qw(proto host port)} = ( $proto, $host, $port );
+
+	main::DEBUGLOG && $log->is_debug && $log->debug("Connecting asynchronously to $proto://$host:$port");
+
+	Slim::Utils::Timers::setTimer( $self, time() + ASYNC_TIMEOUT * 2, \&_asyncTimeout );
+
+	$self->{async_conn} = Plugins::GlobalPlayerUK::simpleAsyncWS::Async->new;
+	$self->{async_conn}->open( {
+		Host      => $host,
+		PeerPort  => $port,
+		Timeout   => ASYNC_TIMEOUT,
+		onConnect => sub { $self->_asyncTcpConnected() },
+		onError   => sub { my ( undef, $err ) = @_; $self->_asyncFailed( 'connect: ' . ( $err // '?' ) ) },
+	} );
+
+	return $self;
+}
+
+
+sub _parseUrl {
+	my $url = shift;
+	return unless defined $url && $url =~ m{^(?:(ws|wss)://)?([^/:]+)(?::(\d+))?(/.*)?$};
+	my ( $proto, $host, $port ) = ( $1, $2, $3 );
+	$proto ||= ( $port && $port == 443 ) ? 'wss' : 'ws';
+	$port  ||= ( $proto eq 'wss' ) ? 443 : 80;
+	return ( $proto, $host, $port );
+}
+
+
+# TCP is connected: for wss do the TLS handshake (non-blocking), then the WebSocket handshake
+sub _asyncTcpConnected {
+	my $self = shift;
+
+	my $sock = $self->{async_conn} ? $self->{async_conn}->socket : undef;
+	return $self->_asyncTeardown() if $self->{closed} || !$sock;
+	$self->{tcp_socket} = $sock;
+
+	if ( $self->{proto} ne 'wss' ) {
+		return $self->_asyncStartWebSocket();
+	}
+
+	my %ssl = ( SSL_startHandshake => 0, SSL_hostname => $self->{host} );
+	$ssl{SSL_verify_mode} = Net::SSLeay::VERIFY_NONE() if preferences('server')->get('insecureHTTPS');
+	if ( !IO::Socket::SSL->start_SSL( $sock, %ssl ) ) {
+		return $self->_asyncFailed( 'TLS: ' . ( $IO::Socket::SSL::SSL_ERROR // $! ) );
+	}
+	$self->{ssl} = 1;
+	$self->_asyncTlsStep();
+
+	return;
+}
+
+
+sub _asyncTlsStep {
+	my $self = shift;
+	my $sock = $self->{tcp_socket} or return;
+
+	Slim::Networking::Select::removeRead($sock);
+	Slim::Networking::Select::removeWrite($sock);
+	return if $self->{closed};
+
+	if ( $sock->connect_SSL ) {
+		main::DEBUGLOG && $log->is_debug && $log->debug("TLS connected to $self->{host}");
+		return $self->_asyncStartWebSocket();
+	}
+
+	my $err = $IO::Socket::SSL::SSL_ERROR;
+	if ( $err == IO::Socket::SSL::SSL_WANT_READ() ) {
+		Slim::Networking::Select::addRead( $sock, sub { $self->_asyncTlsStep() } );
+	} elsif ( $err == IO::Socket::SSL::SSL_WANT_WRITE() ) {
+		Slim::Networking::Select::addWrite( $sock, sub { $self->_asyncTlsStep() } );
+	} else {
+		$self->_asyncFailed("TLS handshake: $err");
+	}
+
+	return;
+}
+
+
+sub _asyncStartWebSocket {
+	my $self = shift;
+	my $sock = $self->{tcp_socket};
+	my $url  = $self->{url};
+
+	$self->{socket_open} = 1;
+	$self->{wbuf}        = '';
+
+	my $client = Protocol::WebSocket::Client->new( url => $url );
+	$self->{client} = $client;
+
+	$client->on( write => sub {
+		my ( undef, $buf ) = @_;
+		$self->_asyncWrite($buf);
+	} );
+
+	$client->on( connect => sub {
+		Slim::Utils::Timers::killTimers( $self, \&_asyncTimeout );
+		$self->{handshake_done} = 1;
+		delete $self->{cb_ConnectFailed};
+		main::INFOLOG && $log->is_info && $log->info("Successfully Connected to $url...");
+		( delete $self->{cb_Connected} )->($self);
+	} );
+
+	$client->on( error => sub {
+		my ( undef, $buf ) = @_;
+		$log->error("ERROR ON WEBSOCKET: $buf");
+		$self->_asyncFailed("WebSocket error: $buf");
+	} );
+
+	$client->on( read => sub {
+		my ( undef, $buf ) = @_;
+		main::INFOLOG && $log->is_info && $log->info("Message Recieved : $buf");
+		if ( $self->{continue_listening} && $self->{cb_Read} ) {
+			$self->{cb_Read}->($buf);
+		} else {
+			push @{ $self->{early} }, $buf;    # arrived before listenAsync(): keep it for then
+		}
+	} );
+
+	$client->on( ping => sub {
+		my ( $c, $buf ) = @_;
+		main::DEBUGLOG && $log->is_debug && $log->debug('Ping sent, sending pong');
+		$c->pong($buf);
+	} );
+
+	Slim::Networking::Select::addRead( $sock, sub { $self->_asyncReadable() } );
+
+	$client->connect;    # sends the HTTP upgrade request; the answer arrives in _asyncReadable
+
+	return;
+}
+
+
+# non-blocking write with a small queue (WebSocket messages here are tiny)
+sub _asyncWrite {
+	my ( $self, $buf ) = @_;
+	return unless $self->{socket_open} && $self->{tcp_socket};
+
+	$self->{wbuf} .= $buf if defined $buf;
+	return unless length $self->{wbuf};
+
+	my $sock = $self->{tcp_socket};
+	my $n    = $self->{ssl} ? $sock->syswrite( $self->{wbuf} ) : syswrite( $sock, $self->{wbuf} );
+
+	if ( !defined $n ) {
+		if ( !( $!{EAGAIN} || $!{EWOULDBLOCK} || $!{EINTR} ) ) {
+			return $self->_asyncFailed("write error: $!");
+		}
+		$n = 0;
+	}
+	substr( $self->{wbuf}, 0, $n, '' );
+
+	if ( length $self->{wbuf} ) {
+		Slim::Networking::Select::addWrite( $sock, sub { $self->_asyncWrite() } );
+	} else {
+		Slim::Networking::Select::removeWrite($sock);
+	}
+
+	return;
+}
+
+
+sub _asyncReadable {
+	my $self = shift;
+
+	while ( my $sock = $self->{tcp_socket} ) {
+		my $buf = '';
+		my $n   = $self->{ssl} ? $sock->sysread( $buf, 16384 ) : sysread( $sock, $buf, 16384 );
+
+		if ( !defined $n ) {
+			return if $!{EAGAIN} || $!{EWOULDBLOCK} || $!{EINTR};    # nothing complete yet
+			return $self->_asyncFailed("read error: $!");
+		}
+		if ( $n == 0 ) {
+			return $self->_asyncFailed('connection closed by remote');
+		}
+
+		$self->{client}->read($buf);
+
+		# TLS can hold decrypted data that select() does not see
+		last unless $self->{ssl} && $self->{tcp_socket} && $self->{tcp_socket}->pending;
+	}
+
+	return;
+}
+
+
+sub _asyncTimeout {
+	my $self = shift;
+	return if $self->{handshake_done} || $self->{closed};
+	$self->_asyncFailed('timed out');
+	return;
+}
+
+
+sub _asyncFailed {
+	my ( $self, $reason ) = @_;
+
+	return if $self->{closed} || $self->{failed};
+	my $wasConnected = $self->{handshake_done};
+	my $listening    = $self->{continue_listening};
+	$self->_asyncTeardown();
+
+	if ( !$wasConnected ) {
+		# fall back to the blocking connect, as before this change
+		$log->warn("Asynchronous web socket connect to $self->{url} failed ($reason), trying blocking connect");
+		my $cbOk   = delete $self->{cb_Connected};
+		my $cbFail = delete $self->{cb_ConnectFailed};
+		my $ok     = 0;
+		my $ws     = Plugins::GlobalPlayerUK::simpleAsyncWS->new( $self->{url}, sub { $ok = 1 }, sub { } );
+		$self->{failed} = 1;
+		if ( $ok && $ws->isOpen ) {
+			$cbOk->($ws) if $cbOk;    # the caller continues with the blocking connection object
+		} else {
+			$ws->close if $ws->isOpen;
+			$cbFail->($reason) if $cbFail;
+		}
+		return;
+	}
+
+	$self->{failed} = 1;
+	$log->error("Web socket to $self->{url} lost: $reason");
+	if ( $listening && $self->{cb_Read_Failed} ) {
+		$self->{continue_listening} = 0;
+		$self->{cb_Read_Failed}->();
+	}
+
+	return;
+}
+
+
+sub _asyncTeardown {
+	my $self = shift;
+
+	Slim::Utils::Timers::killTimers( $self, \&_asyncTimeout );
+	if ( my $sock = $self->{tcp_socket} ) {
+		Slim::Networking::Select::removeRead($sock);
+		Slim::Networking::Select::removeWrite($sock);
+		$sock->close;
+	}
+	$self->{socket_open} = 0;
+	$self->{tcp_socket}  = 0;
+	$self->{async_conn}->socket(undef) if $self->{async_conn};
+
+	return;
+}
+
+
 sub send {
 	my ($self, $buf) = @_;
 
 	main::INFOLOG && $log->is_info && $log->info("Sending on web socket : " . Dumper($buf));
+	return unless $self->{client} && $self->{socket_open};
 	$self->{client}->write($buf);
 
 	return;
+}
+
+
+# LMS async connection (async DNS + non-blocking TCP connect) with a plain socket;
+# TLS is added afterwards with IO::Socket::SSL->start_SSL
+package Plugins::GlobalPlayerUK::simpleAsyncWS::Async;
+
+use base qw(Slim::Networking::Async);
+
+sub new_socket {
+	my ( $self, %args ) = @_;
+	return Plugins::GlobalPlayerUK::simpleAsyncWS::Socket->new(
+		PeerAddr => $args{PeerAddr} || $args{Host},
+		PeerPort => $args{PeerPort},
+	);
+}
+
+
+package Plugins::GlobalPlayerUK::simpleAsyncWS::Socket;
+
+use base qw(IO::Socket::INET Slim::Networking::Async::Socket);
+
+sub new {
+	my ( $class, %args ) = @_;
+	# non-blocking connect: returns at once, LMS's select loop tells when it is connected
+	return $class->SUPER::new( %args, Proto => 'tcp', Blocking => 0 );
+}
+
+sub close {
+	my $self = shift;
+	Slim::Networking::Select::removeError($self);
+	Slim::Networking::Select::removeRead($self);
+	Slim::Networking::Select::removeWrite($self);
+	return $self->SUPER::close(@_);
 }
 
 1;
