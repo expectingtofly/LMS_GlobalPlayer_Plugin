@@ -205,13 +205,13 @@ sub close {
 	# stop any pending programme web socket retry and close it if still open
 	$v->{'closed'} = 1;
 	Slim::Utils::Timers::killTimers($self, \&_startMetaWS);
-	if ($v->{'ws'} && $v->{'ws'}->isOpen()) {
+	if ($v->{'ws'}) {
 		$v->{'ws'}->endListenAsync();
-		$v->{'ws'}->close();
+		$v->{'ws'}->close();    # also stops a connect that is still in progress
 	}
 
-	if ($v->{'trackWS'} && $v->{'trackWS'}->isOpen()) {
-		$v->{'trackWS'}->send('{"actions":[{"type":"unsubscribe","stream_id":"' . $v->{'stationId'} . '"}]}');
+	if ($v->{'trackWS'}) {
+		$v->{'trackWS'}->send('{"actions":[{"type":"unsubscribe","stream_id":"' . $v->{'stationId'} . '"}]}') if $v->{'trackWS'}->isOpen();
 		$v->{'trackWS'}->close();
 	}
 
@@ -491,43 +491,47 @@ sub _startMetaWS {
 
 	return if $v->{'havem3u8'} || $v->{'closed'};
 
-	my $heraldid  = $v->{'stationId'};
-	my $connected = 0;
+	my $heraldid = $v->{'stationId'};
 
-	my $ws = Plugins::GlobalPlayerUK::simpleAsyncWS->new( 'wss://metadata.musicradio.com/v2/now-playing',
+	# asynchronous connect: subscribe once the connection is up
+	# (a callback can come before connectAsync returns; then the object it returns is not kept)
+	my $settled = 0;
+	my $pending = Plugins::GlobalPlayerUK::simpleAsyncWS->connectAsync( 'wss://metadata.musicradio.com/v2/now-playing',
 		sub {
+			my $ws = shift;
+			$settled = 1;
 			main::DEBUGLOG && $log->is_debug && $log->debug("Connect Succeeeded");
-			$connected = 1;
+			if ( $v->{'closed'} || $v->{'havem3u8'} ) {
+				$ws->close();
+				return;
+			}
+			$v->{'ws'} = $ws;
+			$v->{'wsRetries'} = 0;
+			$ws->send('{"actions":[{"type":"subscribe","service":"' . $heraldid . '"}]}');
+
+			$ws->listenAsync(
+				sub {
+					my $readin = shift;
+					main::DEBUGLOG && $log->is_debug && $log->debug("message arrived");
+					if (! $self->inboundMetaData($readin))  {
+						#unsubscribe and resubscribe to trigger again
+						$ws->send('{"actions":[{"type":"unsubscribe","service":"' . $heraldid . '"}]}');
+						$ws->send('{"actions":[{"type":"subscribe","service":"' . $heraldid . '"}]}');
+					}
+				},
+				sub {
+					$log->warn("Failed to read WebSocket for programme meta data");
+					$self->_retryMetaWS() if !$v->{'havem3u8'};
+				},
+			);
 		},
 		sub {
-			$log->error("Failed to Connect to web socket");
-			return;
+			$settled = 1;
+			$log->error("Failed to Connect to web socket: " . ( $_[0] // '' ));
+			$self->_retryMetaWS();
 		},
 	);
-	$v->{'ws'} = $ws;
-
-	if ($connected) {
-		$v->{'wsRetries'} = 0;
-		$ws->send('{"actions":[{"type":"subscribe","service":"' . $heraldid . '"}]}');
-
-		$ws->listenAsync(
-			sub {
-				my $readin = shift;
-				main::DEBUGLOG && $log->is_debug && $log->debug("message arrived");
-				if (! $self->inboundMetaData($readin))  {
-					#unsubscribe and resubscribe to trigger again
-					$ws->send('{"actions":[{"type":"unsubscribe","service":"' . $heraldid . '"}]}');
-					$ws->send('{"actions":[{"type":"subscribe","service":"' . $heraldid . '"}]}');
-				}
-			},
-			sub {
-				$log->warn("Failed to read WebSocket for programme meta data");
-				$self->_retryMetaWS() if !$v->{'havem3u8'};
-			},
-		);
-	} else {
-		$self->_retryMetaWS();
-	}
+	$v->{'ws'} = $pending unless $settled;
 
 	return;
 }
@@ -541,7 +545,7 @@ sub _retryMetaWS {
 
 	if ($v->{'ws'}) {
 		$v->{'ws'}->endListenAsync();
-		$v->{'ws'}->close() if $v->{'ws'}->isOpen();
+		$v->{'ws'}->close();    # also stops a connect that is still in progress
 	}
 	$v->{'ws'} = 0;
 
@@ -618,60 +622,64 @@ sub _placeAfterEpoch {
 sub trackMetaData {
 	my $self = shift;
 	my $v   = $self->vars;
-	my $connected = 0;
 
 	return if $v->{'closed'};    # stream already closed by LMS
 
 	#Do we have a websocket ?
 	if (!$v->{'trackWS'}) {
-		$v->{'trackWS'} = Plugins::GlobalPlayerUK::simpleAsyncWS->new('ws://metadata.musicradio.com/v2/now-playing',		
+		# asynchronous connect: subscribe once the connection is up
+		# (a callback can come before connectAsync returns; then the object it returns is not kept)
+		my $settled = 0;
+		my $pending = Plugins::GlobalPlayerUK::simpleAsyncWS->connectAsync('ws://metadata.musicradio.com/v2/now-playing',
 			sub {
-					main::DEBUGLOG && $log->is_debug && $log->debug("Connected to track WS");
-					$connected = 1;
-					
+				my $ws = shift;
+				$settled = 1;
+				main::DEBUGLOG && $log->is_debug && $log->debug("Connected to track WS");
+				if ( $v->{'closed'} ) {
+					$ws->close();
+					return;
+				}
+				$v->{'trackWS'} = $ws;
+				$v->{'trackWSRetries'} = 0;
+				$ws->send('{"actions":[{"type":"subscribe","service":"' . $v->{'stationId'} . '"}]}');
+				$ws->listenAsync(
+					sub {
+						my $buf = shift;
+						main::DEBUGLOG && $log->is_debug && $log->debug("Message received from web socket");
+						$self->inboundTrackMetaData($buf);
+					},
+					sub {
+						$log->warn("Failed to read WebSocket");
+						$ws->endListenAsync();
+						$ws->close();
+						$v->{'trackWS'} = 0;
+						return if $v->{'closed'};
+						# start listening to track meta data in 30 seconds
+						Slim::Utils::Timers::killTimers($self, \&trackMetaData);
+						Slim::Utils::Timers::setTimer($self, time() + 30, \&trackMetaData);
+					}
+				);
+				Slim::Utils::Timers::killTimers($self, \&sendHeartBeat);    # no duplicate heartbeat timers after a reconnect
+				$self->sendHeartBeat();
 			},
 			sub {
-				$log->error("Failed to Connect to track web socket");
+				$settled = 1;
+				$log->error("Failed to Connect to track web socket: " . ( $_[0] // '' ));
+
+				# drop the failed socket (it blocked any later attempt) and retry with back-off,
+				# instead of showing only the programme info until the next programme
+				$v->{'trackWS'} = 0;
+				return if $v->{'closed'};
+				$v->{'trackWSRetries'}++;
+				my $delay = min( TRACK_WS_MAX_DELAY, 5 * 2 ** ($v->{'trackWSRetries'} - 1) );    # 5, 10, 20, 40, 60 ...
+				$log->warn("Track meta data web socket not available, retry $v->{'trackWSRetries'} in $delay s");
+				Slim::Utils::Timers::killTimers($self, \&trackMetaData);
+				Slim::Utils::Timers::setTimer($self, time() + $delay, \&trackMetaData);
 			}
 		);
-
-		if ($connected) {
-			$v->{'trackWSRetries'} = 0;
-			$v->{'trackWS'}->send('{"actions":[{"type":"subscribe","service":"' . $v->{'stationId'} . '"}]}');			
-			$v->{'trackWS'}->listenAsync(
-				sub {
-					my $buf = shift;
-					main::DEBUGLOG && $log->is_debug && $log->debug("Message received from web socket");					
-					$self->inboundTrackMetaData($buf);					
-				},
-				sub {
-						$log->warn("Failed to read WebSocket");
-						$v->{'trackWS'}->endListenAsync();
-						$v->{'trackWS'}->close();
-						$connected = 0;
-						$v->{'trackWS'} = 0;
-						# start listening to track meta data in 30 seconds
-						Slim::Utils::Timers::setTimer($self, time() + 30, \&trackMetaData);
-				}
-			);
-			Slim::Utils::Timers::killTimers($self, \&sendHeartBeat);    # no duplicate heartbeat timers after a reconnect
-			$self->sendHeartBeat() if $connected;
-		} else {
-			$log->error("Could not listen for track meta data ");
-
-			# drop the failed socket (it blocked any later attempt) and retry with back-off,
-			# instead of showing only the programme info until the next programme
-			$v->{'trackWS'}->close() if $v->{'trackWS'}->isOpen();
-			$v->{'trackWS'} = 0;
-			$v->{'trackWSRetries'}++;
-			my $delay = min( TRACK_WS_MAX_DELAY, 5 * 2 ** ($v->{'trackWSRetries'} - 1) );    # 5, 10, 20, 40, 60 ...
-			$log->warn("Track meta data web socket not available, retry $v->{'trackWSRetries'} in $delay s");
-			Slim::Utils::Timers::killTimers($self, \&trackMetaData);
-			Slim::Utils::Timers::setTimer($self, time() + $delay, \&trackMetaData);
-		}
-		
+		$v->{'trackWS'} = $pending unless $settled;
 	}
-	
+
 	return;
 }
 
