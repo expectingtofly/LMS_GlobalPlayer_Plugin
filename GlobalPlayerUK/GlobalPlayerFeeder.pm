@@ -165,7 +165,11 @@ sub callAPI {
 	Slim::Networking::SimpleAsyncHTTP->new(
 		sub {
 			my $http = shift;
-			$parser->( $http, $callback, $cacheIndex, $extra );
+			# a malformed or unexpected answer from Global must not kill the menu
+			eval { $parser->( $http, $callback, $cacheIndex, $extra ); 1 } or do {
+				$log->error("Could not read Global Player data for $call: $@");
+				$callback->( [ { name => 'Global Player data could not be read, please try again later', type => 'text' } ] );
+			};
 		},
 
 		# Called when no response was received or an error occurred.
@@ -627,7 +631,8 @@ sub getPlaylistStreamUrl {
 	Slim::Networking::SimpleAsyncHTTP->new(
 		sub {
 			my $http = shift;
-			my $JSON = decode_json ${ $http->contentRef };
+			my $JSON = eval { decode_json ${ $http->contentRef } };
+			return $cbN->() unless ref $JSON eq 'HASH' && $JSON->{streamUrl};
 			$cbY->($JSON->{streamUrl});
 		},
 
@@ -652,8 +657,10 @@ sub getPlayableStreamUrl {
 	Slim::Networking::SimpleAsyncHTTP->new(
 		sub {
 			my $http = shift;
-			my $JSON = decode_json ${ $http->contentRef };
-			$cbY->($JSON->{playback}[0]->{url});
+			my $JSON = eval { decode_json ${ $http->contentRef } };
+			my $url = eval { $JSON->{playback}[0]->{url} };
+			return $cbN->() unless $url;
+			$cbY->($url);
 		},
 
 		# Called when no response was received or an error occurred.
@@ -679,7 +686,8 @@ sub getCatchupStreamUrl {
 	Slim::Networking::SimpleAsyncHTTP->new(
 		sub {
 			my $http = shift;
-			my $JSON = decode_json ${ $http->contentRef };
+			my $JSON = eval { decode_json ${ $http->contentRef } };
+			return $cbN->() unless ref $JSON eq 'HASH' && $JSON->{file_url};
 			$cbY->(
 				{
 					name => $JSON->{title},
