@@ -48,6 +48,7 @@ use constant END_OF_M3U8 => '#EXT-X-ENDLIST';
 use constant RETRY_LIMIT => 6;            # was 3, now with back-off (1+2+4+8+8+8 = 31 s total)
 use constant RETRY_MAX_DELAY => 8;        # max seconds between segment / playlist retries
 use constant WS_RETRY_MAX_DELAY => 15;    # max seconds between programme web socket retries
+use constant END_OVERHANG => 20;           # deliver this many seconds past the programme end (s)
 use constant TRACK_WS_MAX_DELAY => 60;    # max seconds between track meta data web socket retries
 
 
@@ -211,16 +212,22 @@ sub setM3U8Array {
 	my @arr = @{$v->{'m3u8Arr'} };
 
 	main::DEBUGLOG && $log->is_debug && $log->debug('starting ' . ((scalar @arr) - 1));
-	for ( my $i = ((scalar @arr) - 1) ; $i >= 6 ; $i -= 2 ) {
-		main::DEBUGLOG && $log->is_debug && $log->debug('comparing ' . substr($arr[$i],0,13) . ' and ' . $fulltime);
-		if (int(substr($arr[$i],0,13)) < $fulltime) {
+
+	# only look at segment lines. Stepping back by 2 from the last line landed on the
+	# #EXTINF lines when a playlist ends with #EXT-X-ENDLIST (finished programme), which then got
+	# requested as a segment URL and gave 404s.
+	my $firstSeg = 0;
+	for ( my $i = ((scalar @arr) - 1) ; $i >= 6 ; $i-- ) {
+		my $e = _segEpoch( $arr[$i] ) or next;
+		$firstSeg = $i;
+		main::DEBUGLOG && $log->is_debug && $log->debug('comparing ' . $e . ' and ' . $fulltime);
+		if ( $e < $fulltime ) {
 			main::DEBUGLOG && $log->is_debug && $log->debug('Found it ' . $i . ' had ' . $arr[$i] . ' and ' . $fulltime);
 			$v->{'arrayPlace'} = $i;
 			return;
 		}
-		main::INFOLOG && $log->is_info && $log->info('Not Found it ' . $i);
 	}
-	$v->{'arrayPlace'} = 6; #set it to start
+	$v->{'arrayPlace'} = $firstSeg || 6; #set it to start (first segment)
 
 	return;
 }
@@ -232,6 +239,36 @@ sub getSeekData {
 	main::INFOLOG && $log->info( 'Trying to seek ' . $newtime );
 
 	return { timeOffset => $newtime };
+}
+
+
+# the programme being played: start and end (epoch s), and the track length for LMS
+sub _setProgramme {
+	my ( $self, $start, $end, $seconds ) = @_;
+	my $v = $self->vars;
+	$seconds //= ( $start && $end ) ? $end - $start : 0;
+	$v->{'progStart'} = $start || 0;
+	$v->{'progEnd'}   = $end   || 0;
+	$v->{'duration'}  = $seconds + CHUNK_SECONDS;
+	main::DEBUGLOG && $log->is_debug && $log->debug("Programme from $v->{'progStart'} to $v->{'progEnd'}, duration $seconds");
+	return;
+}
+
+
+# seconds into the programme at the current position, from the segment time; the line
+# number only as a fallback
+sub _secondsIn {
+	my ( $self, $arr ) = @_;
+	my $v  = $self->vars;
+	my $ep = _segEpoch( $arr->[ $v->{'arrayPlace'} ] // '' );
+	if ( !$ep ) {    # past the end: the last segment, plus its length
+		for ( my $i = $#$arr ; $i >= 6 ; $i-- ) { if ( my $e = _segEpoch( $arr->[$i] ) ) { $ep = $e + CHUNK_SECONDS * 1000; last } }
+	}
+	if ( $ep && $v->{'progStart'} ) {
+		my $s = $ep / 1000 - $v->{'progStart'};
+		return $s if $s >= 0;
+	}
+	return ( ( $v->{'arrayPlace'} - 6 ) / 2 ) * CHUNK_SECONDS;
 }
 
 
@@ -247,11 +284,14 @@ sub setTimings {
 
 	#fix progress bar
 
-	$client->playingSong()->can('startOffset')
-	  ? $client->playingSong()->startOffset($secondsIn)
-	  : ( $client->playingSong()->{startOffset} = $secondsIn );
-	$client->master()->remoteStreamStartTime( time() - $secondsIn );
-	$client->playingSong()->duration( $v->{'duration'} );
+	# this stream's song, which is not yet the playing song when the next programme is
+	# streamed while the previous one still plays
+	$song->can('startOffset')
+	  ? $song->startOffset($secondsIn)
+	  : ( $song->{startOffset} = $secondsIn );
+	my $playing = $client->can('playingSong') ? $client->playingSong() : undef;
+	$client->master()->remoteStreamStartTime( time() - $secondsIn ) if $playing && $playing == $song;
+	$song->duration( $v->{'duration'} );
 	$song->track->secs( $v->{'duration'});
 	Slim::Music::Info::setDelayedCallback( $client, sub { Slim::Control::Request::notifyFromArray( $client, ['newmetadata'] ); }, 'output-only' );
 
@@ -334,9 +374,7 @@ sub new {
 		'havem3u8' => 0,		# Indicator to show that we have the M3U8 URL
 		'onlyMaster' => 0,		# Indicator to show that we have the M3U8 URL
 		'lastm3u8' => 0,		# The time we last retrieved the contents of the M3U8
-		'lastArraySize' => 0,
 		'oldFinishTime' => $props->{oldFinishTime},    #The time the last programme finishied
-		'lastArr' => 0,			# The position of the last audio chunk in the current M3U8 array
 		'isContinue' => $props->{isContinue},   #Indicator that we are continueing to the next live programme (track)
 		'setTimings' => 0,		#Indicator that we have set the current programme timings
 		'headers'	=> 0,		#M3U8 headers for http checking
@@ -344,6 +382,13 @@ sub new {
 		'wsRetries' => 0,		# programme web socket connection attempts that failed
 		'closed' => 0,			# set when LMS closes this stream, stops retries
 		'retryAt' => 0,			# earliest time for the next segment / playlist retry
+		'lastSegEpoch' => 0,		# epoch (ms) of the last segment delivered to the player
+		'reqSegEpoch' => 0,		# epoch (ms) of the last segment requested (in flight or delivered)
+		'prevReqSegEpoch' => 0,		# value before that request, restored when it fails
+		'playlistEnded' => 0,		# the last playlist read ended with #EXT-X-ENDLIST
+		'lastLastItem' => '',		# last line of the previous playlist read
+		'progStart' => 0,		# programme start (epoch s) of the playlist being played
+		'progEnd' => 0,			# programme end (epoch s)
 		'trackWS' => 0,			# The web socket where we get the track information
 		'trackWSRetries' => 0,		# failed track web socket connects in a row
 		'trackData' => '',		# Where we hold the track data
@@ -443,6 +488,28 @@ sub _retryDelay {
 }
 
 
+# epoch in ms from a segment line (file name starts with a 13 digit epoch), 0 if not a segment
+sub _segEpoch {
+	my $line = shift // '';
+	return ( $line =~ m{(?:^|/)(\d{13})[^/]*$} ) ? $1 + 0 : 0;
+}
+
+
+# index of the first segment newer than $epochMs. If there is none yet, return a
+# position just past the last segment, so sysread waits for the next playlist refresh.
+sub _placeAfterEpoch {
+	my ( $arr, $epochMs ) = @_;
+	my $lastSeg = 0;
+
+	for ( my $i = 6 ; $i < scalar @$arr ; $i++ ) {
+		my $e = _segEpoch( $arr->[$i] ) or next;
+		return $i if $e > $epochMs;
+		$lastSeg = $i;
+	}
+	return $lastSeg ? $lastSeg + 2 : 6;
+}
+
+
 sub trackMetaData {
 	my $self = shift;
 	my $v   = $self->vars;
@@ -524,11 +591,7 @@ sub inboundTrackMetaData {
 			$props = generateProps($json);
 			$song->pluginData( props   => $props );
 
-			my $seconds = str2time($props->{'finish'}) - str2time($props->{'start'});
-			my $lastArray = ((int($seconds/CHUNK_SECONDS) * 2 ) ) + 10; #Probably 2 too many, but we want overhang.
-
-			$v->{'lastArr'} = $lastArray;
-			$v->{'duration'} = $seconds + CHUNK_SECONDS;
+			$self->_setProgramme( str2time($props->{'start'}), str2time($props->{'finish'}) );
 			
 			$v->{'m3u8'} = $props->{'m3u8'};
 			$v->{'havem3u8'} = 1;
@@ -536,6 +599,7 @@ sub inboundTrackMetaData {
 			$v->{'setTimings'} = 0;			
 
 			$v->{'onlyMaster'} = 1;
+			# the position in the real playlist is found by segment time on its first read
 		}
 
 		if ( $json->{'now_playing'}->{'type'} eq 'track') {
@@ -624,12 +688,7 @@ sub inboundMetaData {
 			|| ($v->{'isContinue'} && length $props->{m3u8} && ( $props->{'finish'} ne $v->{'oldFinishTime'}))) {
 
 
-			my $seconds = str2time($props->{'finish'}) - str2time($props->{'start'});
-			my $lastArray = ((int($seconds/CHUNK_SECONDS) * 2 ) ) + 10; #Probably 2 too many, but we want overhang.
-
-			$v->{'lastArr'} = $lastArray;
-			$v->{'duration'} = $seconds + CHUNK_SECONDS;
-			main::DEBUGLOG && $log->is_debug && $log->debug("Last array : $lastArray duration $seconds");
+			$self->_setProgramme( str2time($props->{'start'}), str2time($props->{'finish'}) );
 
 			$v->{'ws'}->send('{"actions":[{"type":"unsubscribe","service":"' . $v->{'stationId'} . '"}]}');
 			$v->{'ws'}->close();
@@ -650,12 +709,9 @@ sub inboundMetaData {
 			my $tempm3u8 = _createTemporarym3u8($props->{m3u8}, $v->{'oldFinishTime'} );
 
 
-			my $seconds = 7400;
-			my $lastArray = ((int($seconds/CHUNK_SECONDS) * 2 ) ) + 10; #Probably 2 too many, but we want overhang.
-
-			$v->{'lastArr'} = $lastArray;
-			$v->{'duration'} = $seconds + CHUNK_SECONDS;
-			main::DEBUGLOG && $log->is_debug && $log->debug("Last array : $lastArray duration $seconds");
+			# the temporary playlist starts where the previous programme finished; its end is a guess
+			my $tStart = str2time( $v->{'oldFinishTime'} ) || 0;
+			$self->_setProgramme( $tStart, $tStart ? $tStart + 7400 : 0, 7400 );
 
 			$v->{'ws'}->send('{"actions":[{"type":"unsubscribe","service":"' . $v->{'stationId'} . '"}]}');
 			$v->{'ws'}->close();
@@ -755,7 +811,7 @@ sub sysread {
 						main::DEBUGLOG && $log->is_debug && $log->debug("Reducing start point to allow startup");
 					}
 
-					$self->setTimings((($v->{'arrayPlace'} - 6) / 2) * CHUNK_SECONDS );
+					$self->setTimings( $self->_secondsIn( \@m3u8arr ) );
 					$v->{'setTimings'} = 1;
 
 
@@ -768,16 +824,36 @@ sub sysread {
 				}
 
 				if ((!$v->{'setTimings'}) && $v->{'duration'} ) {
-					$self->setTimings((($v->{'arrayPlace'} - 6) / 2) * CHUNK_SECONDS );
+					$self->setTimings( $self->_secondsIn( \@m3u8arr ) );
 					$v->{'setTimings'} = 1;
 				}
 
-				my $url = _replaceUrl($v->{'m3u8'},$m3u8arr[$v->{'arrayPlace'}]);
-				main::DEBUGLOG && $log->is_debug && $log->debug("Now at  $v->{'arrayPlace'} ending at $v->{'lastArr'} ");
+				if ( $v->{'arrayPlace'} >= scalar @m3u8arr ) {
+					# resumed at the live edge: next segment not published yet, wait for refresh
+					main::DEBUGLOG && $log->is_debug && $log->debug("No segment at $v->{'arrayPlace'} yet, waiting for playlist refresh");
+					$v->{'fetching'} = 0;
+				} else {
+
+				my $segLine = $m3u8arr[$v->{'arrayPlace'}];
+
+				# safety net: never request a tag line (#...) as a segment, step to the next line
+				if ( !_segEpoch($segLine) && $segLine =~ /^#/ ) {
+					main::DEBUGLOG && $log->is_debug && $log->debug("Line $v->{'arrayPlace'} is not a segment ($segLine), moving on");
+					$v->{'arrayPlace'}++;
+					$v->{'fetching'} = 0;
+					$! = EINTR;
+					return undef;
+				}
+				my $url = _replaceUrl($v->{'m3u8'},$segLine);
+				# real length of this segment from its #EXTINF line
+				my $segSecs = ( ( $m3u8arr[ $v->{'arrayPlace'} - 1 ] // '' ) =~ /^#EXTINF:\s*([\d.]+)/ && $1 > 0 ) ? $1 : CHUNK_SECONDS;
+				main::DEBUGLOG && $log->is_debug && $log->debug("Now at $v->{'arrayPlace'}");
 				main::DEBUGLOG && $log->is_debug && $log->debug("Getting $url");
 
 
 				$v->{'arrayPlace'} += 2;
+				$v->{'prevReqSegEpoch'} = $v->{'reqSegEpoch'};
+				$v->{'reqSegEpoch'} = _segEpoch($segLine) || $v->{'reqSegEpoch'};
 
 				Slim::Networking::SimpleAsyncHTTP->new(
 					sub {
@@ -792,8 +868,18 @@ sub sysread {
 				
 						$v->{'inBuf'} .= substr(${ $http->contentRef }, $bytesused, $availbytes);
 
-						if ($v->{'arrayPlace'} > $v->{'lastArr'}) {
-							main::DEBUGLOG && $log->is_debug && $log->debug("Last item end streaming $v->{'lastArr'} ");
+						# remember what the player has received, survives into the next track
+						if ( my $ep = _segEpoch($segLine) ) {
+							$v->{'lastSegEpoch'} = $ep;
+						}
+
+						# end of programme by time (a little past the programme end), not by line
+						# number: line numbers shift once the playlist is a sliding window
+						my $segEnd = ( _segEpoch($segLine) / 1000 ) + $segSecs;
+						# or the playlist is final (#EXT-X-ENDLIST) and this was its last segment
+						if ( ( $v->{'progEnd'} && _segEpoch($segLine) && $segEnd > $v->{'progEnd'} + END_OVERHANG )
+							|| ( $v->{'playlistEnded'} && $v->{'arrayPlace'} >= scalar( @{ $v->{'m3u8Arr'} || [] } ) - 1 ) ) {
+							main::DEBUGLOG && $log->is_debug && $log->debug("Programme end reached, end streaming");
 							$v->{'streaming'} = 0;
 						}
 						$v->{'retryCount'} = 0;
@@ -815,12 +901,14 @@ sub sysread {
 							$log->warn("Failed to connect to $url ($_[1]) retry $v->{'retryCount'} in $delay s");
 							$v->{'retryAt'} = time() + $delay;
 							$v->{'arrayPlace'} -= 2;
+							$v->{'reqSegEpoch'} = $v->{'prevReqSegEpoch'};    # not delivered
 						}
 
 						$v->{'fetching'} = 0;
 
 					}
 				)->get($url,'User-Agent' => $uaString);
+				}    # end of "segment available" block
 			}
 		}
 	}
@@ -868,7 +956,7 @@ sub sysread {
 				);
 
 			} else {
-				if ( !$v->{'fetching'} && (!$v->{'m3u8Arr'} || (($v->{'arrayPlace'} > scalar @m3u8arr) && ( ($v->{'lastm3u8'} + $v->{'m3u8Delay'}) < time() ))) )  {
+				if ( !$v->{'fetching'} && (!$v->{'m3u8Arr'} || (($v->{'arrayPlace'} >= scalar @m3u8arr) && ( ($v->{'lastm3u8'} + $v->{'m3u8Delay'}) < time() ))) )  {    # >= : also refresh when exactly at the end
 					main::DEBUGLOG && $log->is_debug && $log->debug('Getting Fresh M3u8 ' . Time::HiRes::time());
 					$v->{'fetching'} = 1;
 					$self->readM3u8(
@@ -879,27 +967,41 @@ sub sysread {
 							$v->{'m3u8Arr'} =$in;
 							$v->{'lastm3u8'} = time();
 
+							# Our place in the playlist is always the segment after the last one
+							# requested, found by segment time. Line numbers are not stable: they differ between
+							# the temporary and the real programme playlist, and once a programme is longer than
+							# Global keeps (about 4 hours) the playlist becomes a sliding window.
+							if ( $v->{'reqSegEpoch'} ) {
+								my $place = _placeAfterEpoch( $in, $v->{'reqSegEpoch'} );
+								if ( $place != $v->{'arrayPlace'} ) {
+									main::DEBUGLOG && $log->is_debug && $log->debug("Position by segment time: $v->{'arrayPlace'} -> $place");
+									$v->{'arrayPlace'} = $place;
+								}
+							}
+
 							my @lastCheckArr = @{$v->{'m3u8Arr'}};
 							main::DEBUGLOG && $log->is_debug && $log->debug('last item  ' . $lastCheckArr[-1]);
 
-							if ($lastCheckArr[-1] eq END_OF_M3U8) {
-								main::DEBUGLOG && $log->is_debug && $log->debug('New last array from ' . $v->{'lastArr'});
-								$v->{'lastArr'} = (scalar @lastCheckArr) - 2;
-								main::DEBUGLOG && $log->is_debug && $log->debug('setting last array to ' . $v->{'lastArr'});
-								if ( $v->{'arrayPlace'} > $v->{'lastArr'} ) {
+							if (@lastCheckArr && ($lastCheckArr[-1] // '') eq END_OF_M3U8) {    # empty playlist
+								# the playlist is final: end when no segment is left after our place
+								$v->{'playlistEnded'} = 1;
+								if ( $v->{'arrayPlace'} >= ( scalar @lastCheckArr ) - 1 ) {
 									main::DEBUGLOG && $log->is_debug && $log->debug('Already got last item, ending streaming');
 									$v->{'streaming'} = 0;
 								}
 
 							} else {
-								if ( $v->{'lastArraySize'} == scalar $v->{'m3u8Arr'} ) {
-									main::DEBUGLOG && $log->is_debug && $log->debug('Same array size ' . $v->{'lastArraySize'} );
+								# nothing new when the last line is unchanged (the size stays the same
+								# once the playlist is a sliding window)
+								if ( ( $lastCheckArr[-1] // '' ) eq $v->{'lastLastItem'} ) {
+									main::DEBUGLOG && $log->is_debug && $log->debug('No new segment yet');
 									$v->{'m3u8Delay'} = 2;
 								} else {
 									main::DEBUGLOG && $log->is_debug && $log->debug('standard m3u8 wait');
 									$v->{'m3u8Delay'} = 9;
 								}
-								$v->{'lastArraySize'} = scalar $v->{'m3u8Arr'};
+								$v->{'lastLastItem'}  = $lastCheckArr[-1] // '';
+								$v->{'playlistEnded'} = 0;
 							}
 							$v->{'fetching'} = 0;
 
